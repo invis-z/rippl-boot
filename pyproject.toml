@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Python tooling configuration for the host tools (tools/) and their tests (tests/).
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = ["third_party", "build"]
+
+[tool.ruff.lint]
+# pycodestyle errors and warnings, pyflakes, and isort-style import ordering
+select = ["E", "W", "F", "I"]
+
+[tool.ruff.lint.isort]
+# Imports go in three groups: standard library, third-party (pyelftools, pyusb, unicorn), then
+# the rippl-boot tools, which are imported as top-level modules from tools/.
+known-first-party = [
+    "check_binaries",
+    "check_spdx",
+    "embed_asset",
+    "idb_layout",
+    "make_fault_tests",
+    "make_image",
+    "make_rknanofw",
+    "make_uf2",
+    "maskrom_repair",
+    "pack_idb",
+    "rk_crypto",
+    "run_maskrom_tests",
+]

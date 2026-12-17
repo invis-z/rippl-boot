@@ -1,0 +1,14 @@
+build/
+__pycache__/
+*.py[cod]
+*.o
+*.d
+*.a
+*.elf
+*.bin
+*.map
+*.uf2
+*.img
+*.IMG
+*.BIN
+.DS_Store

@@ -1,0 +1,4 @@
+# Host build, test, and repair tool Python dependencies
+pyelftools>=0.31
+pyusb>=1.2
+unicorn>=2.0

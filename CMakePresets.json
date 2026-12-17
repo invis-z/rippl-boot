@@ -1,0 +1,47 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "host",
+      "displayName": "Host unit tests (GCC + ASan/UBSan)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/host",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "RIPPL_BOOT_HOST_TESTS": "ON"
+      }
+    },
+    {
+      "name": "device",
+      "displayName": "Device bare-metal ARM Cortex-M3",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/device",
+      "toolchainFile": "${sourceDir}/cmake/arm-cortex-m3.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "RIPPL_BOOT_HOST_TESTS": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "host",
+      "configurePreset": "host"
+    },
+    {
+      "name": "device",
+      "configurePreset": "device"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "host",
+      "configurePreset": "host",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

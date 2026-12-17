@@ -10,12 +10,51 @@ Second-stage bootloader, updatable UF2 recovery module and maskrom repair tools 
 - **Stage 1 and Stage 2 (ID block, written once):** the RKNanoD boot ROM loads a compact ID block holding a header, Stage 1 and Stage 2 (34 sectors). Stage 2 is a small, screenless C bootloader: it handles power-hold, the watchdog, a self-check CRC, power-on recovery and maskrom key detection before touching eMMC, and the handoff. Firmware `Slot A` and `Slot B` hold the same image: Stage 2 boots A, then B, retrying each once, and passes `r0`/`r1` to the firmware. `r0` says which slot it booted, whether it fell back and why A failed; `r1` is the image's body CRC. Recovery is entered with `r0` = `r1` = 0. Stage 2 contains no ID-block write code.
 - **Recovery module (`Copy A` / `Copy B` in `boot0`):** updatable interactive recovery built with TinyUSB. It presents a 128 MiB virtual FAT16 drive named `RIPPLBOOT` holding `INFO_UF2.TXT`, a self-contained offline help page (`INDEX.HTM`) and, after a failure, `FAILED.TXT`, and logs to a 45×13-character terminal (7×13 px font). It installs firmware and recovery-module updates. Both copies hold the same image, as do both firmware slots: an update writes an invalid side first (otherwise B), verifies it, copies it over the other side and verifies that too. At start-up recovery repairs a bad side from the good one and an out-of-date A from B. Nothing is written while either side has a read error; a failed read is retried once first.
 - **Metadata and session log (`boot1`):** two CRC-checked copies of the region table, plus the last recovery session log.
+- **RAM-run repair build (≤ 65,533 bytes):** sent over the boot ROM's maskrom USB download protocol by `tools/maskrom_repair.py` (Python, pyusb). `ramrun.bin` is the only build that writes the ID block: it writes it zero-padded to 53 sectors in all 5 copies. For zero-write hardware testing, `ramrun_dryrun.bin` verifies everything and writes nothing, and `MASKROM.IMG` is an RKnanoFW image that enters ROM maskrom from the stock firmware.
 
 ## Recovery menu
 
 Hold Menu at power-on to enter recovery. In the menu, ◀ starts USB UF2 recovery, Play jumps to ROM maskrom (USB `2207:262d`) and Power reboots. In USB UF2 recovery, Power reboots when idle and Play jumps to ROM maskrom; holding Power for about 1 s during a transfer aborts it and reboots. If USB is connected at start-up and no key is pressed for 30 s, recovery drops to ROM maskrom. Holding ◀ at start-up with USB connected goes straight to ROM maskrom. It is read before the ADC is set up, so it works even on a cold start where the set-up fails; ▶ and Play do the same only while the reference is still on from before a restart. From off, hold RST and ◀, plug USB in, then let go of RST.
 
 Stage 2 sets up the key ADC before it reads Menu: a 1 MHz clock, and the reference turned on (`GRF_VREF_CON` bit 0) with trim 3 and bandgap 5, where the battery scale expects it. A reset turns the reference off, and then only ◀ reads right.
+
+## Building and testing
+
+Prerequisites: `cmake`, `ninja`, `arm-none-eabi-gcc`, `gcc`, `python3` (`pip install -r requirements.txt` for `pyelftools`, `pyusb` and `unicorn`). Clone with submodules (`git submodule update --init`).
+
+```sh
+# Build bare-metal Cortex-M3 artefacts (stage1, stage2, idb_copy, recovery, ramrun, ramrun_dryrun, MASKROM.IMG, UF2s)
+cmake --preset device && cmake --build --preset device
+
+# Build and run host unit tests (ASan/UBSan), the SPDX check, static binary checks (sizes, symbol isolation,
+# Thumb-2 only, and that every Stage 2 loop has an exit edge) and the Unicorn emulation tests
+cmake --preset host && cmake --build --preset host && ctest --preset host --output-on-failure
+```
+
+## Hardware tests
+
+`tools/run_maskrom_tests.py` walks through the hardware checks step by step over ROM maskrom. First build the device preset, then produce the fault-injection binaries (`stage2_prod.bin`, `stage2_*_test.bin` and `recovery_prod_ramrun.bin`):
+
+```sh
+cmake --build --preset device --target fault_tests
+python3 tools/run_maskrom_tests.py --dir build/device
+```
+
+`--dir` defaults to the script's own directory, which suits a test bundle with the script and binaries side by side.
+
+`--only N` runs step N alone. Step 9 saves a boot-area backup and refuses to replace an existing file unless `--force` is given.
+
+## Backup and revert
+
+`tools/maskrom_repair.py` checks its inputs before it writes anything to the player, and RAM-run checks every UF2 again:
+
+- `--backup-bootarea FILE` refuses to replace an existing file unless `--force` is given. It only accepts a stock boot area: a player that already runs rippl-boot has no stock ID block to back up.
+- `--revert-bootarea FILE` checks the backup first and refuses one that holds rippl-boot's ID block.
+- `--uf2 FILE` can be repeated, and one file may hold several images. After each file the tool asks RAM-run to finish the stream: a file cut off mid-block or missing blocks is reported (`E: UF2 ends mid-block`, `E: UF2 ended early (n of N blocks)`), and any `E:` line stops the run without a reboot.
+- The dry-run RAM-run (`ramrun_dryrun.bin`) writes nothing. It checks firmware and recovery UF2s as they stream, so it needs their blocks in address order, as `make_uf2.py` writes them; out-of-order blocks are rejected with `E: dry-run needs UF2 blocks in address order`.
+- Installing `bootloader_8gb.uf2` without `--backup-bootarea` in the same run warns and asks for confirmation (`[y/N]`); without a terminal it needs `--yes`.
+
+A revert restores only the stock ID block. rippl-boot keeps its firmware slots where FiiO's firmware was, so after a revert the stock firmware may be gone. If the player does not start, reinstall the stock firmware with FiiO's USB firmware update.
 
 ## Licence
 

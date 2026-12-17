@@ -5,6 +5,17 @@ Second-stage bootloader, updatable UF2 recovery module and maskrom repair tools 
 > [!WARNING]
 > **This project is under early development and comes with no warranty.** Writing to internal eMMC boot areas can leave a device unbootable if interrupted or misconfigured. Nothing should be flashed to real hardware until proven in emulation and on a player recoverable through maskrom.
 
+## Architecture
+
+- **Stage 1 and Stage 2 (ID block, written once):** the RKNanoD boot ROM loads a compact ID block holding a header, Stage 1 and Stage 2 (34 sectors). Stage 2 is a small, screenless C bootloader: it handles power-hold, the watchdog, a self-check CRC, power-on recovery and maskrom key detection before touching eMMC, and the handoff. Firmware `Slot A` and `Slot B` hold the same image: Stage 2 boots A, then B, retrying each once, and passes `r0`/`r1` to the firmware. `r0` says which slot it booted, whether it fell back and why A failed; `r1` is the image's body CRC. Recovery is entered with `r0` = `r1` = 0. Stage 2 contains no ID-block write code.
+- **Metadata (`boot1`):** two CRC-checked copies of the region table.
+
+## Recovery menu
+
+Hold Menu at power-on to enter recovery. Holding ◀, ▶ or Play at start-up with USB connected goes straight to ROM maskrom. ◀ is also read before the ADC is set up, so it works even on a cold start where the set-up fails. From off, hold RST and ◀, plug USB in, then let go of RST.
+
+Stage 2 sets up the key ADC before it reads Menu: a 1 MHz clock, and the reference turned on (`GRF_VREF_CON` bit 0) with trim 3 and bandgap 5, where the battery scale expects it. A reset turns the reference off, and then only ◀ reads right.
+
 ## Licence
 
 Licensed under the GNU General Public License v2.0 or later (`GPL-2.0-or-later`); see [LICENSE](LICENSE). Third-party components (such as TinyUSB) retain their own compatible licences and SPDX headers.

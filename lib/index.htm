@@ -1,0 +1,314 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>rippl-boot Recovery</title>
+  <style>
+    /* Catppuccin Latte (light) & Mocha (dark) */
+    :root {
+      color-scheme: light dark;
+      --canvas: #dce0e8;
+      --bg: #eff1f5;
+      --panel: #e6e9ef;
+      --fg: #4c4f69;
+      --mut: #6c6f85;
+      --line: #ccd0da;
+      --border: #bcc0cc;
+      --accent: #1e66f5;
+      --keybg: #eff1f5;
+      --keybd: #bcc0cc;
+      --keysh: #acb0be;
+      --keyhi: #ffffff;
+      --codebg: #dce0e8;
+      --shadow: 0 1px 2px rgba(76, 79, 105, .07), 0 10px 28px rgba(76, 79, 105, .08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #11111b;
+        --bg: #1e1e2e;
+        --panel: #181825;
+        --fg: #cdd6f4;
+        --mut: #a6adc8;
+        --line: #313244;
+        --border: #313244;
+        --accent: #89b4fa;
+        --keybg: #313244;
+        --keybd: #45475a;
+        --keysh: #11111b;
+        --keyhi: #45475a;
+        --codebg: #313244;
+        --shadow: 0 1px 2px rgba(17, 17, 27, .45), 0 12px 32px rgba(17, 17, 27, .45);
+      }
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      padding: 28px 16px 44px;
+      font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      background: var(--canvas);
+      color: var(--fg);
+      -webkit-font-smoothing: antialiased;
+    }
+    .defs {
+      position: absolute;
+      width: 0;
+      height: 0;
+      overflow: hidden;
+    }
+    main {
+      max-width: 660px;
+      margin: 0 auto;
+      padding: 28px 34px 22px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: var(--shadow);
+    }
+    header {
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--line);
+    }
+    h1 {
+      margin: 0;
+      font-size: 25px;
+      font-weight: 650;
+      letter-spacing: -.03em;
+      line-height: 1.2;
+    }
+    section {
+      padding: 22px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    h2 {
+      margin: 0 0 14px;
+      font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+      color: var(--mut);
+    }
+    .steps {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .steps li {
+      display: grid;
+      grid-template-columns: 34px 1fr;
+      gap: 12px;
+      padding: 12px 0;
+      border-top: 1px solid var(--line);
+    }
+    .steps li:first-child {
+      border-top: 0;
+      padding-top: 0;
+    }
+    .steps li:last-child {
+      padding-bottom: 0;
+    }
+    .n {
+      font: 600 12px/1.8 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      color: var(--accent);
+    }
+    .steps p {
+      margin: 0;
+    }
+    .modes {
+      display: grid;
+      gap: 12px;
+    }
+    .mode {
+      padding: 14px 18px 10px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+    }
+    .mhead {
+      margin: 0 0 6px;
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: -.01em;
+      color: var(--fg);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14.5px;
+    }
+    td {
+      padding: 8px 0;
+      border-top: 1px solid var(--line);
+      vertical-align: middle;
+    }
+    tr:first-child td {
+      border-top: 0;
+    }
+    td:first-child {
+      width: 124px;
+      white-space: nowrap;
+      padding-right: 16px;
+    }
+    .note {
+      color: var(--mut);
+      font-size: 13.5px;
+    }
+    p.note {
+      margin: 8px 0 4px;
+    }
+    code {
+      padding: 1px 5px;
+      font: 12.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--codebg);
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      color: var(--fg);
+    }
+    kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 40px;
+      height: 26px;
+      padding: 0 9px;
+      vertical-align: middle;
+      background: var(--keybg);
+      border: 1px solid var(--keybd);
+      border-radius: 5px;
+      box-shadow: inset 0 1px 0 var(--keyhi), 0 1.5px 0 var(--keysh);
+      color: var(--fg);
+    }
+    .ic {
+      width: 14px;
+      height: 14px;
+      flex: none;
+      display: block;
+    }
+    .sep {
+      margin: 0 6px;
+      font-size: 12px;
+      color: var(--mut);
+      vertical-align: middle;
+    }
+    footer {
+      padding-top: 18px;
+      font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--mut);
+    }
+    @media (max-width: 540px) {
+      body {
+        padding: 16px 12px 32px;
+      }
+      main {
+        padding: 22px 20px 18px;
+      }
+      .mode {
+        padding: 12px 14px 8px;
+      }
+      td:first-child {
+        width: auto;
+      }
+    }
+  </style>
+</head>
+<body>
+  <svg class="defs" aria-hidden="true">
+    <symbol id="i-pwr" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <path d="M12 3.5v7.5"/>
+      <path d="M7.3 6.6a7 7 0 1 0 9.4 0"/>
+    </symbol>
+    <symbol id="i-prev" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M18.5 5 5.5 12l13 7z"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M3.5 5 12.5 12 3.5 19z"/>
+      <rect x="15" y="5.5" width="2" height="13" rx="0.6"/>
+      <rect x="19" y="5.5" width="2" height="13" rx="0.6"/>
+    </symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <path d="M4.5 7h15M4.5 12h15M4.5 17h15"/>
+    </symbol>
+  </svg>
+
+  <main>
+    <header>
+      <h1>rippl-boot Recovery</h1>
+    </header>
+
+    <section>
+      <h2>Flashing a UF2 Update</h2>
+      <ol class="steps">
+        <li>
+          <span class="n">01</span>
+          <p>In USB UF2 Recovery, copy a firmware or recovery <code>.uf2</code> file onto the <code>RIPPLBOOT</code> drive. One image per copy: if a file holds both, only the first is installed and the screen says so; copy the other on its own afterwards.</p>
+        </li>
+        <li>
+          <span class="n">02</span>
+          <p>The player writes one side (a bad one first, otherwise B), checks it, copies it to the other side and checks that too.</p>
+        </li>
+        <li>
+          <span class="n">03</span>
+          <p>It then reboots on its own. Do not unplug until the screen says &ldquo;Firmware updated&rdquo; or &ldquo;Recovery updated&rdquo;. If something goes wrong, see <code>FAILED.TXT</code>, then reboot (Power) before trying again.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section>
+      <h2>Controls</h2>
+      <div class="modes">
+        <div class="mode">
+          <h3 class="mhead">Recovery Menu</h3>
+          <table>
+            <tr>
+              <td><kbd title="Left" aria-label="Left"><svg class="ic" aria-hidden="true"><use href="#i-prev"/></svg></kbd></td>
+              <td>USB UF2 Recovery (<code>RIPPLBOOT</code>)</td>
+            </tr>
+            <tr>
+              <td><kbd title="Play" aria-label="Play"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg></kbd></td>
+              <td>ROM maskrom (USB <code>2207:262d</code>)</td>
+            </tr>
+            <tr>
+              <td><kbd title="Power" aria-label="Power"><svg class="ic" aria-hidden="true"><use href="#i-pwr"/></svg></kbd></td>
+              <td>Reboot</td>
+            </tr>
+          </table>
+          <p class="note">With USB connected at start-up, if no key is pressed for 30 s the player drops to ROM maskrom.</p>
+        </div>
+
+        <div class="mode">
+          <h3 class="mhead">USB UF2 Recovery</h3>
+          <table>
+            <tr>
+              <td><kbd title="Power" aria-label="Power"><svg class="ic" aria-hidden="true"><use href="#i-pwr"/></svg></kbd></td>
+              <td>Reboot when idle <span class="note">&mdash; hold ~1 s during a transfer to abort and reboot</span></td>
+            </tr>
+            <tr>
+              <td><kbd title="Play" aria-label="Play"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg></kbd></td>
+              <td>ROM maskrom (USB <code>2207:262d</code>) <span class="note">&mdash; when idle</span></td>
+            </tr>
+          </table>
+        </div>
+
+        <div class="mode">
+          <h3 class="mhead">At Power-On</h3>
+          <table>
+            <tr>
+              <td><kbd title="Menu" aria-label="Menu"><svg class="ic" aria-hidden="true"><use href="#i-menu"/></svg></kbd></td>
+              <td>Open the recovery menu</td>
+            </tr>
+            <tr>
+              <td><kbd title="Left" aria-label="Left"><svg class="ic" aria-hidden="true"><use href="#i-prev"/></svg></kbd></td>
+              <td>ROM maskrom (USB <code>2207:262d</code>) <span class="note">&mdash; with USB connected. From off, hold RST and &#9664;, plug USB in, then let go of RST</span></td>
+            </tr>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <footer>rippl-boot v@RB_VERSION_NUM@+@RB_GIT_HASH@</footer>
+  </main>
+</body>
+</html>

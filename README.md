@@ -8,11 +8,12 @@ Second-stage bootloader, updatable UF2 recovery module and maskrom repair tools 
 ## Architecture
 
 - **Stage 1 and Stage 2 (ID block, written once):** the RKNanoD boot ROM loads a compact ID block holding a header, Stage 1 and Stage 2 (34 sectors). Stage 2 is a small, screenless C bootloader: it handles power-hold, the watchdog, a self-check CRC, power-on recovery and maskrom key detection before touching eMMC, and the handoff. Firmware `Slot A` and `Slot B` hold the same image: Stage 2 boots A, then B, retrying each once, and passes `r0`/`r1` to the firmware. `r0` says which slot it booted, whether it fell back and why A failed; `r1` is the image's body CRC. Recovery is entered with `r0` = `r1` = 0. Stage 2 contains no ID-block write code.
-- **Metadata (`boot1`):** two CRC-checked copies of the region table.
+- **Recovery module (`Copy A` / `Copy B` in `boot0`):** updatable interactive recovery built with TinyUSB. It presents a 128 MiB virtual FAT16 drive named `RIPPLBOOT` holding `INFO_UF2.TXT`, a self-contained offline help page (`INDEX.HTM`) and, after a failure, `FAILED.TXT`, and logs to a 45×13-character terminal (7×13 px font). It installs firmware and recovery-module updates. Both copies hold the same image, as do both firmware slots: an update writes an invalid side first (otherwise B), verifies it, copies it over the other side and verifies that too. At start-up recovery repairs a bad side from the good one and an out-of-date A from B. Nothing is written while either side has a read error; a failed read is retried once first.
+- **Metadata and session log (`boot1`):** two CRC-checked copies of the region table, plus the last recovery session log.
 
 ## Recovery menu
 
-Hold Menu at power-on to enter recovery. Holding ◀, ▶ or Play at start-up with USB connected goes straight to ROM maskrom. ◀ is also read before the ADC is set up, so it works even on a cold start where the set-up fails. From off, hold RST and ◀, plug USB in, then let go of RST.
+Hold Menu at power-on to enter recovery. In the menu, ◀ starts USB UF2 recovery, Play jumps to ROM maskrom (USB `2207:262d`) and Power reboots. In USB UF2 recovery, Power reboots when idle and Play jumps to ROM maskrom; holding Power for about 1 s during a transfer aborts it and reboots. If USB is connected at start-up and no key is pressed for 30 s, recovery drops to ROM maskrom. Holding ◀ at start-up with USB connected goes straight to ROM maskrom. It is read before the ADC is set up, so it works even on a cold start where the set-up fails; ▶ and Play do the same only while the reference is still on from before a restart. From off, hold RST and ◀, plug USB in, then let go of RST.
 
 Stage 2 sets up the key ADC before it reads Menu: a 1 MHz clock, and the reference turned on (`GRF_VREF_CON` bit 0) with trim 3 and bandgap 5, where the battery scale expects it. A reset turns the reference off, and then only ◀ reads right.
 

@@ -1,0 +1,515 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+#include "check.h"
+#include "rb_crc.h"
+#include "rb_image.h"
+#include "rb_mirror.h"
+
+#include <string.h>
+
+enum {
+    SIDE_SECTORS = 16u,
+    IMAGE_SECTORS = 6u,
+    BODY_BYTES = (IMAGE_SECTORS - 1u) * BOOT_SECTOR_SIZE - 100u,
+    DISK_SECTORS = 2u * SIDE_SECTORS
+};
+
+typedef enum Content {
+    C_EMPTY = 0,
+    C_OLD,
+    C_NEW,
+    C_BAD,
+    C_COUNT
+} Content;
+
+typedef struct Disk {
+    uint8_t sec[DISK_SECTORS][BOOT_SECTOR_SIZE];
+    bool dead;
+    int writes_left;
+    uint32_t writes;
+    uint32_t first_write_lba;
+    uint32_t bad_read_lba;
+    int bad_reads_left;
+} Disk;
+
+static Disk disk;
+static uint8_t scratch[BOOT_SECTOR_SIZE] __attribute__((aligned(4)));
+
+static bool disk_read(void *ctx, uint32_t lba, void *buf)
+{
+    (void)ctx;
+    if (disk.dead || lba >= DISK_SECTORS) {
+        return false;
+    }
+    if (lba == disk.bad_read_lba && disk.bad_reads_left != 0) {
+        if (disk.bad_reads_left > 0) {
+            disk.bad_reads_left--;
+        }
+        return false;
+    }
+    memcpy(buf, disk.sec[lba], BOOT_SECTOR_SIZE);
+    return true;
+}
+
+static bool disk_write(void *ctx, uint32_t lba, const void *buf)
+{
+    (void)ctx;
+    if (disk.dead || lba >= DISK_SECTORS) {
+        return false;
+    }
+    if (disk.writes_left == 0) {
+        disk.dead = true;
+        return false;
+    }
+    if (disk.writes_left > 0) {
+        disk.writes_left--;
+    }
+    if (disk.writes == 0u) {
+        disk.first_write_lba = lba;
+    }
+    disk.writes++;
+    memcpy(disk.sec[lba], buf, BOOT_SECTOR_SIZE);
+    return true;
+}
+
+static const RbMirrorSide sides[RB_MIRROR_SIDES] = {
+    {.lba = 0u, .max_bytes = SIDE_SECTORS * BOOT_SECTOR_SIZE},
+    {.lba = SIDE_SECTORS, .max_bytes = SIDE_SECTORS * BOOT_SECTOR_SIZE},
+};
+
+static RbMirrorIo make_io(void)
+{
+    RbMirrorIo io = {NULL, BOOT_MODEL_ECHO_8GB, disk_read, disk_write, NULL};
+    return io;
+}
+
+static void build_image(RbMirrorKind kind, const char *tag, uint8_t fill, uint32_t entry_sp,
+                        uint8_t out[IMAGE_SECTORS][BOOT_SECTOR_SIZE])
+{
+    memset(out, 0, IMAGE_SECTORS * BOOT_SECTOR_SIZE);
+    for (uint32_t i = 0u; i < BODY_BYTES; i++) {
+        out[1u + i / BOOT_SECTOR_SIZE][i % BOOT_SECTOR_SIZE] = (uint8_t)(fill + i * 7u);
+    }
+    uint32_t crc = rb_crc32_ieee(&out[1][0], BODY_BYTES);
+    if (kind == RB_MIRROR_FIRMWARE) {
+        BootImageHeader hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = BOOT_IMAGE_MAGIC;
+        hdr.version = BOOT_ABI_VERSION;
+        hdr.model_id = BOOT_MODEL_ECHO_8GB;
+        memcpy(hdr.build_tag, tag, strlen(tag));
+        hdr.entry_sp = entry_sp;
+        hdr.entry_pc = 0x03050001u;
+        hdr.segment_count = 1u;
+        hdr.segments[0] = (BootImageSegment){BOOT_SECTOR_SIZE, 0x03050000u, BODY_BYTES, BODY_BYTES};
+        hdr.image_size = BOOT_SECTOR_SIZE + BODY_BYTES;
+        hdr.body_crc32 = crc;
+        rb_image_header_seal(&hdr);
+        memcpy(out[0], &hdr, sizeof(hdr));
+    } else {
+        BootRecoveryHeader hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = BOOT_RECOVERY_MAGIC;
+        hdr.version = BOOT_ABI_VERSION;
+        hdr.model_id = BOOT_MODEL_ECHO_8GB;
+        memcpy(hdr.build_tag, tag, strlen(tag));
+        hdr.load_addr = 0x03050000u;
+        hdr.entry_sp = entry_sp;
+        hdr.entry_pc = 0x03050001u;
+        hdr.body_size = BODY_BYTES;
+        hdr.mem_size = BODY_BYTES;
+        hdr.body_crc32 = crc;
+        rb_recovery_header_seal(&hdr);
+        memcpy(out[0], &hdr, sizeof(hdr));
+    }
+}
+
+static uint8_t img_old[IMAGE_SECTORS][BOOT_SECTOR_SIZE];
+static uint8_t img_new[IMAGE_SECTORS][BOOT_SECTOR_SIZE];
+
+static void put_side(RbMirrorSideId side, Content c)
+{
+    uint32_t base = sides[side].lba;
+    memset(disk.sec[base], 0, SIDE_SECTORS * BOOT_SECTOR_SIZE);
+    if (c == C_OLD || c == C_BAD) {
+        memcpy(disk.sec[base], img_old, sizeof(img_old));
+    } else if (c == C_NEW) {
+        memcpy(disk.sec[base], img_new, sizeof(img_new));
+    }
+    if (c == C_BAD) {
+        disk.sec[base + 2u][17] ^= 0x40u;
+    }
+}
+
+static void reset_disk(Content a, Content b)
+{
+    memset(&disk, 0, sizeof(disk));
+    disk.writes_left = -1;
+    disk.bad_read_lba = 0xFFFFFFFFu;
+    put_side(RB_MIRROR_SIDE_A, a);
+    put_side(RB_MIRROR_SIDE_B, b);
+}
+
+static bool side_is(RbMirrorSideId side, Content c)
+{
+    const void *img = c == C_NEW ? (const void *)img_new : (const void *)img_old;
+    return memcmp(disk.sec[sides[side].lba], img, IMAGE_SECTORS * BOOT_SECTOR_SIZE) == 0;
+}
+
+static bool content_valid(Content c)
+{
+    return c == C_OLD || c == C_NEW;
+}
+
+static Content side_content(RbMirrorKind kind, RbMirrorSideId side)
+{
+    RbMirrorIo io = make_io();
+    RbMirrorState st;
+    rb_mirror_check(&io, kind, sides[side], scratch, &st);
+    if (!st.valid) {
+        return C_EMPTY;
+    }
+    return side_is(side, C_NEW) ? C_NEW : C_OLD;
+}
+
+static Content booted(RbMirrorKind kind)
+{
+    Content a = side_content(kind, RB_MIRROR_SIDE_A);
+    return a != C_EMPTY ? a : side_content(kind, RB_MIRROR_SIDE_B);
+}
+
+static uint32_t verified_calls;
+static bool verified_side_valid;
+
+static void note_verified(const RbMirrorState *written_state)
+{
+    verified_calls++;
+    verified_side_valid = written_state->valid;
+}
+
+static void stream_new(RbMirrorSideId side)
+{
+    for (uint32_t s = 0u; s < IMAGE_SECTORS; s++) {
+        if (!disk_write(NULL, sides[side].lba + s, img_new[s])) {
+            return;
+        }
+    }
+}
+
+static void check_both(RbMirrorKind kind, RbMirrorState *a, RbMirrorState *b)
+{
+    RbMirrorIo io = make_io();
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, a);
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_B], scratch, b);
+}
+
+static void test_plan_and_first_write(void)
+{
+    RbMirrorState v = {
+        .valid = true, .sectors = 3u, .header_crc32 = 5u, .body_crc32 = 1u, .tag = "a"};
+    RbMirrorState w = v;
+    w.body_crc32 = 2u;
+    RbMirrorState t = v;
+    memcpy(t.tag, "b", 2u);
+    RbMirrorState h = v;
+    h.header_crc32 = 6u;
+    RbMirrorState bad = {.valid = false, .fail = RB_MIRROR_FAIL_CRC};
+    RbMirrorState unread = {.valid = false, .fail = RB_MIRROR_FAIL_READ};
+    CHECK_EQ(RB_MIRROR_IN_SYNC, rb_mirror_plan(&v, &v));
+    CHECK_EQ(RB_MIRROR_SYNC_B_TO_A, rb_mirror_plan(&v, &w));
+    CHECK_EQ(RB_MIRROR_SYNC_B_TO_A, rb_mirror_plan(&v, &t));
+    CHECK_EQ(RB_MIRROR_SYNC_B_TO_A, rb_mirror_plan(&v, &h));
+    CHECK_EQ(RB_MIRROR_SYNC_B_TO_A, rb_mirror_plan(&bad, &v));
+    CHECK_EQ(RB_MIRROR_SYNC_A_TO_B, rb_mirror_plan(&v, &bad));
+    CHECK_EQ(RB_MIRROR_NO_VALID, rb_mirror_plan(&bad, &bad));
+    CHECK_EQ(RB_MIRROR_READ_ERROR, rb_mirror_plan(&unread, &v));
+    CHECK_EQ(RB_MIRROR_READ_ERROR, rb_mirror_plan(&v, &unread));
+    CHECK_EQ(RB_MIRROR_READ_ERROR, rb_mirror_plan(&unread, &bad));
+
+    RbMirrorSideId first = RB_MIRROR_SIDES;
+    CHECK(rb_mirror_first_write(&bad, &v, &first));
+    CHECK_EQ(RB_MIRROR_SIDE_A, first);
+    CHECK(rb_mirror_first_write(&v, &bad, &first));
+    CHECK_EQ(RB_MIRROR_SIDE_B, first);
+    CHECK(rb_mirror_first_write(&v, &v, &first));
+    CHECK_EQ(RB_MIRROR_SIDE_B, first);
+    CHECK(rb_mirror_first_write(&bad, &bad, &first));
+    CHECK_EQ(RB_MIRROR_SIDE_B, first);
+    first = RB_MIRROR_SIDES;
+    CHECK(!rb_mirror_first_write(&unread, &v, &first));
+    CHECK(!rb_mirror_first_write(&v, &unread, &first));
+    CHECK(!rb_mirror_first_write(&unread, &bad, &first));
+    CHECK_EQ(RB_MIRROR_SIDES, first);
+}
+
+static void check_reports_failure_reason(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    RbMirrorState st;
+    reset_disk(C_BAD, C_EMPTY);
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, &st);
+    CHECK(!st.valid);
+    CHECK_EQ(RB_MIRROR_FAIL_CRC, st.fail);
+    CHECK(strcmp(st.tag, RB_MIRROR_TAG_INVALID) == 0);
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_B], scratch, &st);
+    CHECK_EQ(RB_MIRROR_FAIL_HEADER, st.fail);
+    disk.dead = true;
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, &st);
+    CHECK_EQ(RB_MIRROR_FAIL_READ, st.fail);
+    reset_disk(C_OLD, C_EMPTY);
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, &st);
+    CHECK(st.valid);
+    CHECK_EQ(IMAGE_SECTORS, st.sectors);
+    CHECK(strcmp(st.tag, "old") == 0);
+}
+
+static void check_read_errors(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    RbMirrorState st;
+
+    reset_disk(C_OLD, C_OLD);
+    disk.bad_read_lba = sides[RB_MIRROR_SIDE_A].lba + 3u;
+    disk.bad_reads_left = 1;
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, &st);
+    CHECK(st.valid);
+
+    for (RbMirrorSideId side = RB_MIRROR_SIDE_A; side < RB_MIRROR_SIDES; side++) {
+        for (Content other = C_EMPTY; other < C_COUNT; other++) {
+            Content a = side == RB_MIRROR_SIDE_A ? C_NEW : other;
+            Content b = side == RB_MIRROR_SIDE_A ? other : C_NEW;
+            reset_disk(a, b);
+            disk.bad_read_lba = sides[side].lba + 2u;
+            disk.bad_reads_left = -1;
+            RbMirrorReport rep;
+            CHECK(!rb_mirror_repair(&io, kind, sides, scratch, &rep));
+            CHECK_EQ(RB_MIRROR_READ_ERROR, rep.plan);
+            CHECK_EQ(0u, disk.writes);
+            RbMirrorState sa;
+            RbMirrorState sb;
+            check_both(kind, &sa, &sb);
+            RbMirrorSideId first;
+            CHECK(!rb_mirror_first_write(&sa, &sb, &first));
+        }
+    }
+}
+
+static void check_repair_every_combination(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    for (Content a = C_EMPTY; a < C_COUNT; a++) {
+        for (Content b = C_EMPTY; b < C_COUNT; b++) {
+            reset_disk(a, b);
+            RbMirrorReport rep;
+            bool ok = rb_mirror_repair(&io, kind, sides, scratch, &rep);
+            bool valid_a = content_valid(a);
+            bool valid_b = content_valid(b);
+            if (!valid_a && !valid_b) {
+                CHECK(!ok);
+                CHECK_EQ(RB_MIRROR_NO_VALID, rep.plan);
+                CHECK_EQ(0u, disk.writes);
+                continue;
+            }
+            CHECK(ok);
+            Content want = valid_b ? b : a;
+            CHECK(side_is(RB_MIRROR_SIDE_A, want));
+            CHECK(side_is(RB_MIRROR_SIDE_B, want));
+            if (a == b) {
+                CHECK_EQ(0u, disk.writes);
+            } else {
+                CHECK_EQ(valid_b ? sides[RB_MIRROR_SIDE_A].lba : sides[RB_MIRROR_SIDE_B].lba,
+                         disk.first_write_lba);
+            }
+        }
+    }
+}
+
+static void check_update_every_combination(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    for (Content a = C_EMPTY; a < C_COUNT; a++) {
+        for (Content b = C_EMPTY; b < C_COUNT; b++) {
+            reset_disk(a, b);
+            RbMirrorState sa;
+            RbMirrorState sb;
+            check_both(kind, &sa, &sb);
+            RbMirrorSideId first = RB_MIRROR_SIDES;
+            CHECK(rb_mirror_first_write(&sa, &sb, &first));
+            if (sa.valid != sb.valid) {
+                CHECK_EQ(sa.valid ? RB_MIRROR_SIDE_B : RB_MIRROR_SIDE_A, first);
+            } else {
+                CHECK_EQ(RB_MIRROR_SIDE_B, first);
+            }
+            stream_new(first);
+            RbMirrorState ws;
+            RbMirrorState os;
+            verified_calls = 0u;
+            CHECK(rb_mirror_complete_update(&io, kind, sides, first, scratch, &ws, &os,
+                                            note_verified));
+            CHECK_EQ(1u, verified_calls);
+            CHECK(verified_side_valid);
+            CHECK(side_is(RB_MIRROR_SIDE_A, C_NEW));
+            CHECK(side_is(RB_MIRROR_SIDE_B, C_NEW));
+        }
+    }
+}
+
+static void check_update_power_cuts(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    for (Content a = C_EMPTY; a < C_COUNT; a++) {
+        for (Content b = C_EMPTY; b < C_COUNT; b++) {
+            reset_disk(a, b);
+            Content before = booted(kind);
+            for (int cut = 0; cut <= (int)(2u * IMAGE_SECTORS); cut++) {
+                reset_disk(a, b);
+                RbMirrorState sa;
+                RbMirrorState sb;
+                check_both(kind, &sa, &sb);
+                RbMirrorSideId first = RB_MIRROR_SIDES;
+                CHECK(rb_mirror_first_write(&sa, &sb, &first));
+                disk.writes_left = cut;
+                stream_new(first);
+                RbMirrorState ws;
+                RbMirrorState os;
+                /* The hook runs once, and only when the written side verified; without one
+                 * (odd cuts) the update goes the same way. */
+                verified_calls = 0u;
+                bool done = rb_mirror_complete_update(&io, kind, sides, first, scratch, &ws, &os,
+                                                      (cut & 1) != 0 ? NULL : note_verified);
+                CHECK_EQ((cut & 1) == 0 && ws.valid ? 1u : 0u, verified_calls);
+                disk.dead = false;
+                disk.writes_left = -1;
+                Content now = booted(kind);
+                if (before != C_EMPTY) {
+                    CHECK(now != C_EMPTY);
+                }
+                if (done) {
+                    CHECK_EQ(C_NEW, now);
+                }
+                if (cut >= (int)IMAGE_SECTORS && first == RB_MIRROR_SIDE_B && before != C_EMPTY) {
+                    CHECK_EQ(cut > (int)IMAGE_SECTORS ? C_NEW : before, now);
+                }
+                if (cut < (int)IMAGE_SECTORS && content_valid(a)) {
+                    CHECK_EQ(before, now);
+                }
+                Content held_b = side_content(kind, RB_MIRROR_SIDE_B);
+                Content held_a = side_content(kind, RB_MIRROR_SIDE_A);
+                RbMirrorReport rep;
+                bool synced = rb_mirror_repair(&io, kind, sides, scratch, &rep);
+                if (now != C_EMPTY) {
+                    CHECK(synced);
+                    Content want = held_b != C_EMPTY ? held_b : held_a;
+                    CHECK_EQ(want, booted(kind));
+                    CHECK(side_is(RB_MIRROR_SIDE_A, want));
+                    CHECK(side_is(RB_MIRROR_SIDE_B, want));
+                }
+            }
+        }
+    }
+}
+
+static void check_repair_power_cuts(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    static const Content pairs[][2] = {{C_BAD, C_NEW}, {C_NEW, C_BAD}, {C_EMPTY, C_OLD},
+                                       {C_OLD, C_NEW}, {C_NEW, C_OLD}, {C_OLD, C_EMPTY}};
+    for (size_t p = 0u; p < sizeof(pairs) / sizeof(pairs[0]); p++) {
+        for (int cut = 0; cut <= (int)IMAGE_SECTORS; cut++) {
+            reset_disk(pairs[p][0], pairs[p][1]);
+            Content want = content_valid(pairs[p][1]) ? pairs[p][1] : pairs[p][0];
+            disk.writes_left = cut;
+            RbMirrorReport rep;
+            (void)rb_mirror_repair(&io, kind, sides, scratch, &rep);
+            disk.dead = false;
+            disk.writes_left = -1;
+            CHECK(booted(kind) != C_EMPTY);
+            CHECK(rb_mirror_repair(&io, kind, sides, scratch, &rep));
+            CHECK(side_is(RB_MIRROR_SIDE_A, want));
+            CHECK(side_is(RB_MIRROR_SIDE_B, want));
+        }
+    }
+}
+
+static void check_header_only_difference_is_repaired(RbMirrorKind kind)
+{
+    static uint8_t img_other_sp[IMAGE_SECTORS][BOOT_SECTOR_SIZE];
+    build_image(kind, "old", 0x11u, 0x03008000u, img_other_sp);
+    reset_disk(C_OLD, C_EMPTY);
+    memcpy(disk.sec[sides[RB_MIRROR_SIDE_B].lba], img_other_sp, sizeof(img_other_sp));
+    RbMirrorIo io = make_io();
+    RbMirrorReport rep;
+    CHECK(rb_mirror_repair(&io, kind, sides, scratch, &rep));
+    CHECK_EQ(RB_MIRROR_SYNC_B_TO_A, rep.plan);
+    CHECK(memcmp(disk.sec[sides[RB_MIRROR_SIDE_A].lba], img_other_sp, sizeof(img_other_sp)) == 0);
+}
+
+static void check_copy_rejects_oversized_source(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    reset_disk(C_NEW, C_EMPTY);
+    RbMirrorState src;
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, &src);
+    RbMirrorSide small = {sides[RB_MIRROR_SIDE_B].lba, (IMAGE_SECTORS - 1u) * BOOT_SECTOR_SIZE};
+    RbMirrorState dst;
+    CHECK(!rb_mirror_copy(&io, kind, sides[RB_MIRROR_SIDE_A], &src, small, scratch, &dst));
+    CHECK_EQ(0u, disk.writes);
+}
+
+static void check_copy_reports_write_and_read_failures(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    RbMirrorState src;
+    RbMirrorState dst;
+
+    /* A write that fails is reported as a write error, not a read error. */
+    reset_disk(C_NEW, C_EMPTY);
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, &src);
+    disk.writes_left = 2;
+    CHECK(!rb_mirror_copy(&io, kind, sides[RB_MIRROR_SIDE_A], &src, sides[RB_MIRROR_SIDE_B],
+                          scratch, &dst));
+    CHECK_EQ(RB_MIRROR_FAIL_WRITE, dst.fail);
+    CHECK(!dst.valid);
+
+    /* A source read that fails stays a read error. */
+    reset_disk(C_NEW, C_EMPTY);
+    rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, &src);
+    disk.bad_read_lba = sides[RB_MIRROR_SIDE_A].lba + 2u;
+    disk.bad_reads_left = 1;
+    CHECK(!rb_mirror_copy(&io, kind, sides[RB_MIRROR_SIDE_A], &src, sides[RB_MIRROR_SIDE_B],
+                          scratch, &dst));
+    CHECK_EQ(RB_MIRROR_FAIL_READ, dst.fail);
+}
+
+static void run_kind(RbMirrorKind kind)
+{
+    build_image(kind, "old", 0x11u, 0x03004000u, img_old);
+    build_image(kind, "new", 0x5Au, 0x03004000u, img_new);
+    check_reports_failure_reason(kind);
+    check_read_errors(kind);
+    check_repair_every_combination(kind);
+    check_update_every_combination(kind);
+    check_update_power_cuts(kind);
+    check_repair_power_cuts(kind);
+    check_header_only_difference_is_repaired(kind);
+    check_copy_rejects_oversized_source(kind);
+    check_copy_reports_write_and_read_failures(kind);
+}
+
+static void test_firmware_slots(void)
+{
+    run_kind(RB_MIRROR_FIRMWARE);
+}
+
+static void test_recovery_copies(void)
+{
+    run_kind(RB_MIRROR_RECOVERY);
+}
+
+int main(void)
+{
+    RUN_TEST(test_plan_and_first_write);
+    RUN_TEST(test_firmware_slots);
+    RUN_TEST(test_recovery_copies);
+    return rb_test_failures == 0 ? 0 : 1;
+}

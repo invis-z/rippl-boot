@@ -1,0 +1,197 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+#include "rb_mirror.h"
+
+#include "rb_crc.h"
+#include "rb_image.h"
+
+#include <stddef.h>
+#include <string.h>
+
+static void poll_io(const RbMirrorIo *io)
+{
+    if (io->poll != NULL) {
+        io->poll(io->ctx);
+    }
+}
+
+static void set_tag(RbMirrorState *out, const char *tag)
+{
+    memcpy(out->tag, tag, BOOT_BUILD_TAG_BYTES);
+    out->tag[BOOT_BUILD_TAG_BYTES - 1u] = '\0';
+    if (out->tag[0] == '\0') {
+        memcpy(out->tag, RB_MIRROR_TAG_UNNAMED, sizeof(RB_MIRROR_TAG_UNNAMED));
+    }
+}
+
+static void reset_state(RbMirrorState *out)
+{
+    memset(out, 0, sizeof(*out));
+    memcpy(out->tag, RB_MIRROR_TAG_INVALID, sizeof(RB_MIRROR_TAG_INVALID));
+    out->fail = RB_MIRROR_FAIL_READ;
+}
+
+static void check_once(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide side, uint8_t *buf,
+                       RbMirrorState *out)
+{
+    reset_state(out);
+    if (!io->read(io->ctx, side.lba, buf)) {
+        return;
+    }
+    out->fail = RB_MIRROR_FAIL_HEADER;
+    uint32_t body_bytes = 0u;
+    uint32_t expected_crc = 0u;
+    uint32_t header_crc = 0u;
+    char tag[BOOT_BUILD_TAG_BYTES];
+    if (kind == RB_MIRROR_FIRMWARE) {
+        BootImageHeader hdr;
+        memcpy(&hdr, buf, sizeof(hdr));
+        if (!rb_image_header_valid(&hdr, io->model_id, side.max_bytes)) {
+            return;
+        }
+        body_bytes = hdr.image_size - BOOT_SECTOR_SIZE;
+        expected_crc = hdr.body_crc32;
+        header_crc = hdr.header_crc32;
+        memcpy(tag, hdr.build_tag, sizeof(tag));
+    } else {
+        BootRecoveryHeader hdr;
+        memcpy(&hdr, buf, sizeof(hdr));
+        if (!rb_recovery_header_valid(&hdr, io->model_id, side.max_bytes)) {
+            return;
+        }
+        body_bytes = hdr.body_size;
+        expected_crc = hdr.body_crc32;
+        header_crc = hdr.header_crc32;
+        memcpy(tag, hdr.build_tag, sizeof(tag));
+    }
+
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t remaining = body_bytes;
+    uint32_t lba = side.lba + 1u;
+    while (remaining > 0u) {
+        poll_io(io);
+        if (!io->read(io->ctx, lba++, buf)) {
+            out->fail = RB_MIRROR_FAIL_READ;
+            return;
+        }
+        uint32_t chunk = remaining < BOOT_SECTOR_SIZE ? remaining : BOOT_SECTOR_SIZE;
+        crc = rb_crc32_ieee_update(crc, buf, chunk);
+        remaining -= chunk;
+    }
+    if ((~crc) != expected_crc) {
+        out->fail = RB_MIRROR_FAIL_CRC;
+        return;
+    }
+    out->valid = true;
+    out->fail = RB_MIRROR_FAIL_NONE;
+    out->sectors = 1u + (body_bytes + BOOT_SECTOR_SIZE - 1u) / BOOT_SECTOR_SIZE;
+    out->header_crc32 = header_crc;
+    out->body_crc32 = expected_crc;
+    set_tag(out, tag);
+}
+
+void rb_mirror_check(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide side, uint8_t *buf,
+                     RbMirrorState *out)
+{
+    for (uint32_t attempt = 0u; attempt < RB_MIRROR_CHECK_ATTEMPTS; attempt++) {
+        check_once(io, kind, side, buf, out);
+        if (out->fail != RB_MIRROR_FAIL_READ) {
+            return;
+        }
+    }
+}
+
+static bool same_image(const RbMirrorState *a, const RbMirrorState *b)
+{
+    return a->sectors == b->sectors && a->header_crc32 == b->header_crc32 &&
+           a->body_crc32 == b->body_crc32 && memcmp(a->tag, b->tag, BOOT_BUILD_TAG_BYTES) == 0;
+}
+
+RbMirrorPlan rb_mirror_plan(const RbMirrorState *a, const RbMirrorState *b)
+{
+    if (a->fail == RB_MIRROR_FAIL_READ || b->fail == RB_MIRROR_FAIL_READ) {
+        return RB_MIRROR_READ_ERROR;
+    }
+    if (a->valid && b->valid) {
+        return same_image(a, b) ? RB_MIRROR_IN_SYNC : RB_MIRROR_SYNC_B_TO_A;
+    }
+    if (b->valid) {
+        return RB_MIRROR_SYNC_B_TO_A;
+    }
+    if (a->valid) {
+        return RB_MIRROR_SYNC_A_TO_B;
+    }
+    return RB_MIRROR_NO_VALID;
+}
+
+bool rb_mirror_first_write(const RbMirrorState *a, const RbMirrorState *b, RbMirrorSideId *first)
+{
+    if (a->fail == RB_MIRROR_FAIL_READ || b->fail == RB_MIRROR_FAIL_READ) {
+        return false;
+    }
+    *first = (!a->valid && b->valid) ? RB_MIRROR_SIDE_A : RB_MIRROR_SIDE_B;
+    return true;
+}
+
+bool rb_mirror_copy(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide src,
+                    const RbMirrorState *src_state, RbMirrorSide dst, uint8_t *buf,
+                    RbMirrorState *dst_out)
+{
+    reset_state(dst_out);
+    if (!src_state->valid || src_state->sectors == 0u ||
+        (uint64_t)src_state->sectors * BOOT_SECTOR_SIZE > dst.max_bytes) {
+        return false;
+    }
+    for (uint32_t s = 0u; s < src_state->sectors; s++) {
+        poll_io(io);
+        if (!io->read(io->ctx, src.lba + s, buf)) {
+            return false; /* dst_out stays "read error" */
+        }
+        if (!io->write(io->ctx, dst.lba + s, buf)) {
+            dst_out->fail = RB_MIRROR_FAIL_WRITE;
+            return false;
+        }
+    }
+    rb_mirror_check(io, kind, dst, buf, dst_out);
+    return dst_out->valid && same_image(src_state, dst_out);
+}
+
+bool rb_mirror_repair(const RbMirrorIo *io, RbMirrorKind kind,
+                      const RbMirrorSide sides[RB_MIRROR_SIDES], uint8_t *buf,
+                      RbMirrorReport *report)
+{
+    memset(report, 0, sizeof(*report));
+    rb_mirror_check(io, kind, sides[RB_MIRROR_SIDE_A], buf, &report->before[RB_MIRROR_SIDE_A]);
+    rb_mirror_check(io, kind, sides[RB_MIRROR_SIDE_B], buf, &report->before[RB_MIRROR_SIDE_B]);
+    report->plan =
+        rb_mirror_plan(&report->before[RB_MIRROR_SIDE_A], &report->before[RB_MIRROR_SIDE_B]);
+    if (report->plan == RB_MIRROR_IN_SYNC) {
+        report->after = report->before[RB_MIRROR_SIDE_A];
+        return true;
+    }
+    if (report->plan != RB_MIRROR_SYNC_B_TO_A && report->plan != RB_MIRROR_SYNC_A_TO_B) {
+        return false;
+    }
+    RbMirrorSideId src =
+        report->plan == RB_MIRROR_SYNC_B_TO_A ? RB_MIRROR_SIDE_B : RB_MIRROR_SIDE_A;
+    RbMirrorSideId dst = src == RB_MIRROR_SIDE_A ? RB_MIRROR_SIDE_B : RB_MIRROR_SIDE_A;
+    return rb_mirror_copy(io, kind, sides[src], &report->before[src], sides[dst], buf,
+                          &report->after);
+}
+
+bool rb_mirror_complete_update(const RbMirrorIo *io, RbMirrorKind kind,
+                               const RbMirrorSide sides[RB_MIRROR_SIDES], RbMirrorSideId written,
+                               uint8_t *buf, RbMirrorState *written_state,
+                               RbMirrorState *other_state, RbMirrorVerifiedFn verified)
+{
+    RbMirrorSideId other = written == RB_MIRROR_SIDE_A ? RB_MIRROR_SIDE_B : RB_MIRROR_SIDE_A;
+    reset_state(other_state);
+    rb_mirror_check(io, kind, sides[written], buf, written_state);
+    if (!written_state->valid) {
+        return false;
+    }
+    if (verified != NULL) {
+        verified(written_state);
+    }
+    return rb_mirror_copy(io, kind, sides[written], written_state, sides[other], buf, other_state);
+}

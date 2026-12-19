@@ -826,6 +826,63 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         reason = BOOT_HANDOFF_REASON_READ << BOOT_HANDOFF_REASON_SHIFT
         self.assertEqual((fallback | reason, crc_b), emu_rd.handoff)
 
+    def _install_payload_slot_a(self, emu: RKNanoDEmulator, payload_bytes: int) -> bytes:
+        """Replace Slot A with a firmware image carrying an unloaded payload; return the image."""
+        self._install_standard_disk(emu)
+        fw = make_image.build_firmware_image(
+            [make_image.LoadSegment(SLOT_A_ENTRY, b"\x00\xBF\x00\xBF" + b"SLOTA_OK", 12)],
+            entry_sp=DEFAULT_ENTRY_SP,
+            entry_pc=SLOT_A_ENTRY | 1,
+            model_id=make_image.MODELS["8gb"],
+            build_tag="slot-a-payload",
+            payload=bytes((i * 7) & 0xFF for i in range(payload_bytes)),
+        )
+        emu.put_bytes(PART_USER, SLOT_A_LBA, fw)
+        return fw
+
+    def _slot_reads(self, emu: RKNanoDEmulator, first_lba: int) -> list[int]:
+        return [
+            arg
+            for idx, arg in emu.mmc_commands
+            if idx == MMC_READ_SINGLE_BLOCK and first_lba <= arg < first_lba + SLOT_SECTORS
+        ]
+
+    def test_stage2_reads_and_checks_only_the_boot_range(self):
+        emu = RKNanoDEmulator(target_addrs=ALL_TARGETS)
+        fw = self._install_payload_slot_a(emu, 64 * 1024)
+        boot_size = struct.unpack_from("<I", fw, make_image.IMAGE_BOOT_SIZE_OFFSET)[0]
+        boot_sectors = (boot_size + SECTOR_SIZE - 1) // SECTOR_SIZE
+        # A damaged payload is the firmware's to find: Stage 2 neither reads nor checks it.
+        emu.corrupt(PART_USER, SLOT_A_LBA + boot_sectors + 3, 9)
+        self._run_stage2(emu)
+        self.assertEqual(jump(SLOT_A_ENTRY), emu.outcome)
+        body_crc = struct.unpack_from("<I", fw, IMAGE_BODY_CRC_OFFSET)[0]
+        self.assertEqual((BOOT_HANDOFF_MAGIC, body_crc), emu.handoff)
+        self.assertEqual(
+            list(range(SLOT_A_LBA, SLOT_A_LBA + boot_sectors)), self._slot_reads(emu, SLOT_A_LBA)
+        )
+
+        # Damage inside the boot range still fails Slot A's check.
+        emu_bad = RKNanoDEmulator(target_addrs=ALL_TARGETS)
+        self._install_payload_slot_a(emu_bad, 64 * 1024)
+        emu_bad.corrupt(PART_USER, SLOT_A_LBA + 1, 5, xor=0x01)
+        self._run_stage2(emu_bad)
+        self.assertEqual(jump(SLOT_B_ENTRY), emu_bad.outcome)
+        reason = BOOT_HANDOFF_REASON_CRC << BOOT_HANDOFF_REASON_SHIFT
+        self.assertEqual(
+            BOOT_HANDOFF_MAGIC | BOOT_HANDOFF_SLOT_B | BOOT_HANDOFF_FALLBACK | reason,
+            emu_bad.handoff[0],
+        )
+
+    def test_large_payload_does_not_slow_the_boot(self):
+        # A firmware the size of rippl's (8 MiB, nearly all of it unloaded payload) costs Stage 2
+        # one header read plus the boot range, not 16k sector reads.
+        emu = RKNanoDEmulator(target_addrs=ALL_TARGETS)
+        self._install_payload_slot_a(emu, 8 * 1024 * 1024 - 1024)
+        self._run_stage2(emu)
+        self.assertEqual(jump(SLOT_A_ENTRY), emu.outcome)
+        self.assertEqual(2, len(self._slot_reads(emu, SLOT_A_LBA)))
+
     def test_info_record_without_slot_a_is_rejected(self):
         # rb_boot_info_valid requires both slots, so a record without Slot A is invalid and a
         # firmware handoff can never report BOOT_HANDOFF_REASON_MISSING. With both copies

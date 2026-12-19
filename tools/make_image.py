@@ -45,6 +45,8 @@ BOOT1_INFO_B_SECTOR = 0x0400
 IMAGE_BODY_CRC_OFFSET = 44
 IMAGE_SEGMENTS_OFFSET = 48
 IMAGE_SEGMENT_BYTES = 16
+IMAGE_BOOT_SIZE_OFFSET = IMAGE_SEGMENTS_OFFSET + MAX_SEGMENTS * IMAGE_SEGMENT_BYTES
+IMAGE_BOOT_CRC_OFFSET = IMAGE_BOOT_SIZE_OFFSET + 4
 
 # BootRecoveryHeader field offsets (load_addr, entry_sp, entry_pc, body_size, mem_size follow
 # each other as five little-endian words from RECOVERY_LOAD_ADDR_OFFSET).
@@ -133,8 +135,14 @@ def build_firmware_image(
     model_id: int,
     build_tag: str,
     flags: int = 0,
+    payload: bytes = b"",
 ) -> bytes:
-    """Build a 512-byte BootImageHeader + packed segment payloads."""
+    """Build a 512-byte BootImageHeader, the packed segments, then payload.
+
+    The segments form the boot range that Stage 2 loads and checks at every boot. payload follows
+    it unloaded: recovery installs, mirrors and checks it with the rest of the image, and the
+    firmware reads it from its slot itself.
+    """
     if not 1 <= len(segments) <= MAX_SEGMENTS:
         raise ValueError(f"need 1..{MAX_SEGMENTS} segments, got {len(segments)}")
     pc_even = _validate_entry_vector(entry_sp, entry_pc)
@@ -163,6 +171,9 @@ def build_firmware_image(
         body += seg.data
         seg_records.append((file_offset, seg.load_addr, len(seg.data), seg.mem_size))
 
+    boot_size = SECTOR_SIZE + len(body)
+    boot_crc = crc32_ieee(bytes(body))
+    body += payload
     image_size = SECTOR_SIZE + len(body)
     body_crc = crc32_ieee(bytes(body))
 
@@ -186,6 +197,7 @@ def build_firmware_image(
         struct.pack_into(
             "<IIII", header, IMAGE_SEGMENTS_OFFSET + idx * IMAGE_SEGMENT_BYTES, *rec
         )
+    struct.pack_into("<II", header, IMAGE_BOOT_SIZE_OFFSET, boot_size, boot_crc)
     header_crc = crc32_ieee(bytes(header[:HEADER_CRC_OFFSET]))
     struct.pack_into("<I", header, HEADER_CRC_OFFSET, header_crc)
     return bytes(header) + bytes(body)
@@ -256,6 +268,11 @@ def main() -> int:
         default=DEFAULT_ENTRY_SP,
         help=f"Initial stack pointer (default: {DEFAULT_ENTRY_SP:#010x})",
     )
+    parser.add_argument(
+        "--payload",
+        type=Path,
+        help="firmware only: file appended after the loaded segments, outside the boot range",
+    )
     args = parser.parse_args()
 
     entry_pc, segments = parse_elf(args.elf.read_bytes())
@@ -264,11 +281,16 @@ def main() -> int:
         if len(segments) != 1:
             parser.error("a recovery module ELF must have exactly one PT_LOAD segment")
         seg = segments[0]
+        if args.payload is not None:
+            parser.error("--payload is for firmware images only")
         image = build_recovery_image(
             seg.load_addr, seg.data, seg.mem_size, args.sp, entry_pc, model_id, args.tag
         )
     else:
-        image = build_firmware_image(segments, args.sp, entry_pc, model_id, args.tag)
+        payload = args.payload.read_bytes() if args.payload is not None else b""
+        image = build_firmware_image(
+            segments, args.sp, entry_pc, model_id, args.tag, payload=payload
+        )
     args.output.write_bytes(image)
     return 0
 

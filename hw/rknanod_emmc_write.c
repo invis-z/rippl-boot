@@ -126,6 +126,8 @@ void rb_sector_stream_init(RbSectorStream *s, RbEmmcPart part, uint32_t base_lba
     s->pending_lba = 0xFFFFFFFFu;
     s->pending_count = 0u;
     memset(s->pending_dirty, 0, sizeof(s->pending_dirty));
+    s->head_wiped = false;
+    s->head_held = false;
 }
 
 void rb_sector_stream_reset(RbSectorStream *s)
@@ -151,6 +153,30 @@ bool rb_sector_stream_flush(RbSectorStream *s)
         return false;
     }
     uint8_t rmw_buf[BOOT_SECTOR_SIZE] __attribute__((aligned(4)));
+    if (!s->head_wiped) {
+        /* Before any of the new image is on the card, the old header goes. */
+        memset(rmw_buf, 0, sizeof(rmw_buf));
+        if (!rb_emmc_write_sectors(s->part, s->base_lba, 1u, rmw_buf)) {
+            rb_sector_stream_reset(s);
+            return false;
+        }
+        s->head_wiped = true;
+    }
+    if (s->pending_lba == s->base_lba) {
+        /* The header is kept back: lay what has come of it over what is held (zeroes at first,
+         * as on the card). */
+        if (!s->head_held) {
+            memset(s->head_buf, 0, sizeof(s->head_buf));
+            s->head_held = true;
+        }
+        for (uint32_t i = 0u; i < BOOT_SECTOR_SIZE; i++) {
+            if ((s->pending_dirty[i >> 3] & (uint8_t)(1u << (i & 7u))) != 0u) {
+                s->head_buf[i] = s->pending_buf[i];
+            }
+        }
+        rb_sector_stream_reset(s);
+        return true;
+    }
     const uint8_t *src = s->pending_buf;
     if (s->pending_count < BOOT_SECTOR_SIZE) {
         if (!rb_emmc_read_sectors(s->pending_lba, 1u, rmw_buf)) {
@@ -167,6 +193,16 @@ bool rb_sector_stream_flush(RbSectorStream *s)
     bool ok = rb_emmc_write_sectors(s->part, s->pending_lba, 1u, src);
     rb_sector_stream_reset(s);
     return ok;
+}
+
+bool rb_sector_stream_commit(RbSectorStream *s)
+{
+    if (!rb_sector_stream_flush(s) || !s->head_held) {
+        return false;
+    }
+    s->head_held = false;
+    return rb_emmc_select_part(s->part) &&
+           rb_emmc_write_sectors(s->part, s->base_lba, 1u, s->head_buf);
 }
 
 bool rb_sector_stream_write(RbSectorStream *s, uint32_t offset, const uint8_t *data,

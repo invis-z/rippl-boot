@@ -11,6 +11,8 @@ enum {
     SIDE_SECTORS = 16u,
     IMAGE_SECTORS = 6u,
     BODY_BYTES = (IMAGE_SECTORS - 1u) * BOOT_SECTOR_SIZE - 100u,
+    BOOT_BYTES = BOOT_SECTOR_SIZE + 88u, /* the firmware's boot range: the start of its body */
+    SIDE_WRITES = IMAGE_SECTORS + 1u,    /* to write a side: its header wiped, then every sector */
     DISK_SECTORS = 2u * SIDE_SECTORS
 };
 
@@ -101,9 +103,12 @@ static void build_image(RbMirrorKind kind, const char *tag, uint8_t fill, uint32
         hdr.entry_sp = entry_sp;
         hdr.entry_pc = 0x03050001u;
         hdr.segment_count = 1u;
-        hdr.segments[0] = (BootImageSegment){BOOT_SECTOR_SIZE, 0x03050000u, BODY_BYTES, BODY_BYTES};
+        /* Stage 2 loads and checks the boot range only; the rest is payload it never reads. */
+        hdr.segments[0] = (BootImageSegment){BOOT_SECTOR_SIZE, 0x03050000u, BOOT_BYTES, BOOT_BYTES};
         hdr.image_size = BOOT_SECTOR_SIZE + BODY_BYTES;
         hdr.body_crc32 = crc;
+        hdr.boot_size = BOOT_SECTOR_SIZE + BOOT_BYTES;
+        hdr.boot_crc32 = rb_crc32_ieee(&out[1][0], BOOT_BYTES);
         rb_image_header_seal(&hdr);
         memcpy(out[0], &hdr, sizeof(hdr));
     } else {
@@ -172,6 +177,38 @@ static Content side_content(RbMirrorKind kind, RbMirrorSideId side)
     return side_is(side, C_NEW) ? C_NEW : C_OLD;
 }
 
+/*
+ * What Stage 2 goes by. It boots a firmware slot on its header and boot range alone, and never
+ * reads the payload after them; a recovery copy it checks whole.
+ */
+static bool stage2_would_boot(RbMirrorKind kind, RbMirrorSideId side)
+{
+    const uint8_t *base = disk.sec[sides[side].lba];
+    if (kind == RB_MIRROR_FIRMWARE) {
+        BootImageHeader hdr;
+        memcpy(&hdr, base, sizeof(hdr));
+        return rb_image_header_valid(&hdr, BOOT_MODEL_ECHO_8GB, sides[side].max_bytes) &&
+               rb_crc32_ieee(base + BOOT_SECTOR_SIZE, hdr.boot_size - BOOT_SECTOR_SIZE) ==
+                   hdr.boot_crc32;
+    }
+    BootRecoveryHeader hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+    return rb_recovery_header_valid(&hdr, BOOT_MODEL_ECHO_8GB, sides[side].max_bytes) &&
+           rb_crc32_ieee(base + BOOT_SECTOR_SIZE, hdr.body_size) == hdr.body_crc32;
+}
+
+/* The side Stage 2 starts, A before B, must be a whole image: never a good header and boot
+ * range in front of a payload that was not all written. */
+static void check_stage2_boots_only_whole_images(RbMirrorKind kind)
+{
+    for (uint32_t i = 0u; i < RB_MIRROR_SIDES; i++) {
+        if (stage2_would_boot(kind, (RbMirrorSideId)i)) {
+            CHECK(side_content(kind, (RbMirrorSideId)i) != C_EMPTY);
+            return;
+        }
+    }
+}
+
 static Content booted(RbMirrorKind kind)
 {
     Content a = side_content(kind, RB_MIRROR_SIDE_A);
@@ -187,9 +224,16 @@ static void note_verified(const RbMirrorState *written_state)
     verified_side_valid = written_state->valid;
 }
 
+/* Stream the new image into a side the way an update does: the old header wiped, then the
+ * body, then the header. That is SIDE_WRITES writes, as for a copy. */
 static void stream_new(RbMirrorSideId side)
 {
-    for (uint32_t s = 0u; s < IMAGE_SECTORS; s++) {
+    static const uint8_t wiped[BOOT_SECTOR_SIZE];
+    if (!disk_write(NULL, sides[side].lba, wiped)) {
+        return;
+    }
+    for (uint32_t i = 0u; i < IMAGE_SECTORS; i++) {
+        uint32_t s = (i + 1u) % IMAGE_SECTORS;
         if (!disk_write(NULL, sides[side].lba + s, img_new[s])) {
             return;
         }
@@ -240,6 +284,34 @@ static void test_plan_and_first_write(void)
     CHECK(!rb_mirror_first_write(&v, &unread, &first));
     CHECK(!rb_mirror_first_write(&unread, &bad, &first));
     CHECK_EQ(RB_MIRROR_SIDES, first);
+}
+
+/*
+ * A firmware image's boot range has a CRC of its own, the one Stage 2 boots by. The check
+ * must refuse a header whose boot_crc32 is wrong, wherever in the body the range ends.
+ */
+static void check_boot_range_crc(void)
+{
+    RbMirrorIo io = make_io();
+    static const uint32_t ends[] = {
+        1u, 188u, BOOT_SECTOR_SIZE, BOOT_SECTOR_SIZE + 1u, 1000u, BODY_BYTES - 1u, BODY_BYTES};
+    for (size_t e = 0u; e < sizeof(ends) / sizeof(ends[0]); e++) {
+        for (uint32_t wrong = 0u; wrong < 2u; wrong++) {
+            reset_disk(C_OLD, C_EMPTY);
+            uint8_t *sec = disk.sec[sides[RB_MIRROR_SIDE_A].lba];
+            BootImageHeader hdr;
+            memcpy(&hdr, sec, sizeof(hdr));
+            hdr.segments[0] = (BootImageSegment){BOOT_SECTOR_SIZE, 0x03050000u, ends[e], ends[e]};
+            hdr.boot_size = BOOT_SECTOR_SIZE + ends[e];
+            hdr.boot_crc32 = rb_crc32_ieee(&img_old[1][0], ends[e]) ^ wrong;
+            rb_image_header_seal(&hdr);
+            memcpy(sec, &hdr, sizeof(hdr));
+            RbMirrorState st;
+            rb_mirror_check(&io, RB_MIRROR_FIRMWARE, sides[RB_MIRROR_SIDE_A], scratch, &st);
+            CHECK_EQ(wrong == 0u, st.valid);
+            CHECK_EQ(wrong == 0u ? RB_MIRROR_FAIL_NONE : RB_MIRROR_FAIL_CRC, st.fail);
+        }
+    }
 }
 
 static void check_reports_failure_reason(RbMirrorKind kind)
@@ -361,7 +433,7 @@ static void check_update_power_cuts(RbMirrorKind kind)
         for (Content b = C_EMPTY; b < C_COUNT; b++) {
             reset_disk(a, b);
             Content before = booted(kind);
-            for (int cut = 0; cut <= (int)(2u * IMAGE_SECTORS); cut++) {
+            for (int cut = 0; cut <= (int)(2u * SIDE_WRITES); cut++) {
                 reset_disk(a, b);
                 RbMirrorState sa;
                 RbMirrorState sb;
@@ -380,6 +452,7 @@ static void check_update_power_cuts(RbMirrorKind kind)
                 CHECK_EQ((cut & 1) == 0 && ws.valid ? 1u : 0u, verified_calls);
                 disk.dead = false;
                 disk.writes_left = -1;
+                check_stage2_boots_only_whole_images(kind);
                 Content now = booted(kind);
                 if (before != C_EMPTY) {
                     CHECK(now != C_EMPTY);
@@ -387,10 +460,10 @@ static void check_update_power_cuts(RbMirrorKind kind)
                 if (done) {
                     CHECK_EQ(C_NEW, now);
                 }
-                if (cut >= (int)IMAGE_SECTORS && first == RB_MIRROR_SIDE_B && before != C_EMPTY) {
-                    CHECK_EQ(cut > (int)IMAGE_SECTORS ? C_NEW : before, now);
+                if (cut >= (int)SIDE_WRITES && first == RB_MIRROR_SIDE_B && before != C_EMPTY) {
+                    CHECK_EQ(cut > (int)SIDE_WRITES ? C_NEW : before, now);
                 }
-                if (cut < (int)IMAGE_SECTORS && content_valid(a)) {
+                if (cut < (int)SIDE_WRITES && content_valid(a)) {
                     CHECK_EQ(before, now);
                 }
                 Content held_b = side_content(kind, RB_MIRROR_SIDE_B);
@@ -415,7 +488,7 @@ static void check_repair_power_cuts(RbMirrorKind kind)
     static const Content pairs[][2] = {{C_BAD, C_NEW}, {C_NEW, C_BAD}, {C_EMPTY, C_OLD},
                                        {C_OLD, C_NEW}, {C_NEW, C_OLD}, {C_OLD, C_EMPTY}};
     for (size_t p = 0u; p < sizeof(pairs) / sizeof(pairs[0]); p++) {
-        for (int cut = 0; cut <= (int)IMAGE_SECTORS; cut++) {
+        for (int cut = 0; cut <= (int)SIDE_WRITES; cut++) {
             reset_disk(pairs[p][0], pairs[p][1]);
             Content want = content_valid(pairs[p][1]) ? pairs[p][1] : pairs[p][0];
             disk.writes_left = cut;
@@ -423,6 +496,7 @@ static void check_repair_power_cuts(RbMirrorKind kind)
             (void)rb_mirror_repair(&io, kind, sides, scratch, &rep);
             disk.dead = false;
             disk.writes_left = -1;
+            check_stage2_boots_only_whole_images(kind);
             CHECK(booted(kind) != C_EMPTY);
             CHECK(rb_mirror_repair(&io, kind, sides, scratch, &rep));
             CHECK(side_is(RB_MIRROR_SIDE_A, want));
@@ -486,6 +560,9 @@ static void run_kind(RbMirrorKind kind)
     build_image(kind, "old", 0x11u, 0x03004000u, img_old);
     build_image(kind, "new", 0x5Au, 0x03004000u, img_new);
     check_reports_failure_reason(kind);
+    if (kind == RB_MIRROR_FIRMWARE) {
+        check_boot_range_crc();
+    }
     check_read_errors(kind);
     check_repair_every_combination(kind);
     check_update_every_combination(kind);

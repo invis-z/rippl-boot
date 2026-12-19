@@ -153,10 +153,12 @@ typedef struct BootImageHeader {
     uint32_t entry_sp;
     uint32_t entry_pc;
     uint32_t segment_count;
-    uint32_t image_size;
-    uint32_t body_crc32;
+    uint32_t image_size; /* whole image, header included: what recovery installs and mirrors */
+    uint32_t body_crc32; /* CRC-32 of [512, image_size) */
     BootImageSegment segments[BOOT_MAX_SEGMENTS];
-    uint8_t reserved[BOOT_SECTOR_SIZE - 52u - BOOT_MAX_SEGMENTS * sizeof(BootImageSegment)];
+    uint32_t boot_size;  /* [512, boot_size) holds every loaded segment; Stage 2 reads only that */
+    uint32_t boot_crc32; /* CRC-32 of [512, boot_size), checked by Stage 2 at every boot */
+    uint8_t reserved[BOOT_SECTOR_SIZE - 60u - BOOT_MAX_SEGMENTS * sizeof(BootImageSegment)];
     uint32_t header_crc32;
 } BootImageHeader;
 

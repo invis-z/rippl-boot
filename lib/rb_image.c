@@ -57,6 +57,9 @@ bool rb_image_header_valid(const BootImageHeader *header, uint16_t expected_mode
     if (header->image_size <= BOOT_SECTOR_SIZE || header->image_size > slot_bytes) {
         return false;
     }
+    if (header->boot_size <= BOOT_SECTOR_SIZE || header->boot_size > header->image_size) {
+        return false;
+    }
     if (header->build_tag[BOOT_BUILD_TAG_BYTES - 1u] != '\0') {
         return false;
     }
@@ -81,8 +84,8 @@ bool rb_image_header_valid(const BootImageHeader *header, uint16_t expected_mode
             return false;
         }
         if (s->file_size > 0u) {
-            if (s->file_offset < BOOT_SECTOR_SIZE || s->file_offset >= header->image_size ||
-                s->file_size > header->image_size - s->file_offset) {
+            if (s->file_offset < BOOT_SECTOR_SIZE || s->file_offset >= header->boot_size ||
+                s->file_size > header->boot_size - s->file_offset) {
                 return false;
             }
             if (pc_even >= s->load_addr && pc_even - s->load_addr < s->file_size) {

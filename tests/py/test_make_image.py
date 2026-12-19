@@ -60,6 +60,25 @@ class MakeImageTest(unittest.TestCase):
         self.assertEqual((DEFAULT_ENTRY_SP, 2, 0x100), (addr1, fsz1, msz1))
         self.assertEqual(b"\xAA\xBB", img[off1:off1 + fsz1])
 
+        # Without a payload the boot range is the whole image.
+        boot_size, boot_crc = struct.unpack_from("<II", img, make_image.IMAGE_BOOT_SIZE_OFFSET)
+        self.assertEqual((len(img), body_crc), (boot_size, boot_crc))
+
+    def test_payload_follows_the_boot_range(self):
+        segs = [make_image.LoadSegment(CODE_ADDR, b"\x01\x02\x03\x04", 4)]
+        payload = bytes(range(256)) * 3
+        img = make_image.build_firmware_image(
+            segs, DEFAULT_ENTRY_SP, CODE_ADDR | 1, MODEL_8GB, "p", payload=payload
+        )
+        size, body_crc = struct.unpack_from("<II", img, 40)
+        boot_size, boot_crc = struct.unpack_from("<II", img, make_image.IMAGE_BOOT_SIZE_OFFSET)
+        self.assertEqual(SECTOR_SIZE + 4, boot_size)
+        self.assertEqual(crc32_ieee(img[SECTOR_SIZE:boot_size]), boot_crc)
+        self.assertEqual(payload, img[boot_size:])
+        self.assertEqual(len(img), size)
+        self.assertEqual(crc32_ieee(img[SECTOR_SIZE:]), body_crc)
+        self.assertLessEqual(make_image.IMAGE_BOOT_SIZE_OFFSET + 8, HEADER_CRC_OFFSET)
+
     def test_build_recovery_image_header_and_crcs(self):
         body = bytes(range(256))
         img = make_image.build_recovery_image(

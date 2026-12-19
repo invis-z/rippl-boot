@@ -24,7 +24,9 @@ static BootImageHeader make_valid_firmware_header(void)
     hdr.segment_count = 2u;
     hdr.segments[0] = (BootImageSegment){512u, 0x03050000u, 0x4000u, 0x4000u};
     hdr.segments[1] = (BootImageSegment){512u + 0x4000u, 0x03004000u, 0x100u, 0x10000u};
-    hdr.image_size = 512u + 0x4100u;
+    hdr.boot_size = 512u + 0x4100u;
+    hdr.boot_crc32 = 0x9ABCDEF0u;
+    hdr.image_size = hdr.boot_size + 0x10000u;
     hdr.body_crc32 = 0x12345678u;
     rb_image_header_seal(&hdr);
     return hdr;
@@ -72,6 +74,27 @@ static void test_firmware_header_validation(void)
     fits.segments[1].load_addr = BOOT_STAGE2_RAM_START - fits.segments[1].mem_size;
     rb_image_header_seal(&fits);
     CHECK(rb_image_header_valid(&fits, BOOT_MODEL_ECHO_8GB, TEST_SLOT_BYTES));
+
+    /* The boot range must hold every loaded segment and lie inside the image. */
+    BootImageHeader no_boot = make_valid_firmware_header();
+    no_boot.boot_size = 0u;
+    rb_image_header_seal(&no_boot);
+    CHECK(!rb_image_header_valid(&no_boot, BOOT_MODEL_ECHO_8GB, TEST_SLOT_BYTES));
+
+    BootImageHeader boot_past_image = make_valid_firmware_header();
+    boot_past_image.boot_size = boot_past_image.image_size + 512u;
+    rb_image_header_seal(&boot_past_image);
+    CHECK(!rb_image_header_valid(&boot_past_image, BOOT_MODEL_ECHO_8GB, TEST_SLOT_BYTES));
+
+    BootImageHeader seg_past_boot = make_valid_firmware_header();
+    seg_past_boot.boot_size -= 1u;
+    rb_image_header_seal(&seg_past_boot);
+    CHECK(!rb_image_header_valid(&seg_past_boot, BOOT_MODEL_ECHO_8GB, TEST_SLOT_BYTES));
+
+    BootImageHeader whole = make_valid_firmware_header();
+    whole.boot_size = whole.image_size;
+    rb_image_header_seal(&whole);
+    CHECK(rb_image_header_valid(&whole, BOOT_MODEL_ECHO_8GB, TEST_SLOT_BYTES));
 
     /* Overlapping RAM segments fail. */
     BootImageHeader overlap = make_valid_firmware_header();

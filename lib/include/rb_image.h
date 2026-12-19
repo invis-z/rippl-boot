@@ -13,7 +13,8 @@
 void rb_image_header_seal(BootImageHeader *header);
 
 /* Validate firmware image header fields, segment bounds, non-overlap, entry vector, and CRC.
- * slot_bytes is the byte capacity of the eMMC slot holding this image. */
+ * slot_bytes is the byte capacity of the eMMC slot holding this image. Every loaded segment
+ * must lie inside the boot range [512, boot_size), and boot_size must not exceed image_size. */
 bool rb_image_header_valid(const BootImageHeader *header, uint16_t expected_model,
                            uint32_t slot_bytes);
 

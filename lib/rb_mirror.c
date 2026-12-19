@@ -31,6 +31,23 @@ static void reset_state(RbMirrorState *out)
     out->fail = RB_MIRROR_FAIL_READ;
 }
 
+/*
+ * CRC a chunk of the body that starts `done` bytes into it. A firmware image's boot range is the
+ * body's first boot_bytes, so its CRC is this same running CRC as it stands at that point:
+ * *boot_crc takes it when the chunk reaches there.
+ */
+static uint32_t crc_body_chunk(uint32_t crc, const uint8_t *data, uint32_t chunk, uint32_t done,
+                               uint32_t boot_bytes, uint32_t *boot_crc)
+{
+    if (done < boot_bytes && boot_bytes - done <= chunk) {
+        uint32_t head = boot_bytes - done;
+        crc = rb_crc32_ieee_update(crc, data, head);
+        *boot_crc = crc;
+        return rb_crc32_ieee_update(crc, data + head, chunk - head);
+    }
+    return rb_crc32_ieee_update(crc, data, chunk);
+}
+
 static void check_once(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide side, uint8_t *buf,
                        RbMirrorState *out)
 {
@@ -41,6 +58,8 @@ static void check_once(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide sid
     out->fail = RB_MIRROR_FAIL_HEADER;
     uint32_t body_bytes = 0u;
     uint32_t expected_crc = 0u;
+    uint32_t boot_bytes = 0u; /* firmware only: the part of the body Stage 2 loads and checks */
+    uint32_t expected_boot_crc = 0u;
     uint32_t header_crc = 0u;
     char tag[BOOT_BUILD_TAG_BYTES];
     if (kind == RB_MIRROR_FIRMWARE) {
@@ -51,6 +70,8 @@ static void check_once(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide sid
         }
         body_bytes = hdr.image_size - BOOT_SECTOR_SIZE;
         expected_crc = hdr.body_crc32;
+        boot_bytes = hdr.boot_size - BOOT_SECTOR_SIZE;
+        expected_boot_crc = hdr.boot_crc32;
         header_crc = hdr.header_crc32;
         memcpy(tag, hdr.build_tag, sizeof(tag));
     } else {
@@ -66,6 +87,7 @@ static void check_once(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide sid
     }
 
     uint32_t crc = 0xFFFFFFFFu;
+    uint32_t boot_crc = 0xFFFFFFFFu;
     uint32_t remaining = body_bytes;
     uint32_t lba = side.lba + 1u;
     while (remaining > 0u) {
@@ -75,10 +97,11 @@ static void check_once(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide sid
             return;
         }
         uint32_t chunk = remaining < BOOT_SECTOR_SIZE ? remaining : BOOT_SECTOR_SIZE;
-        crc = rb_crc32_ieee_update(crc, buf, chunk);
+        crc = crc_body_chunk(crc, buf, chunk, body_bytes - remaining, boot_bytes, &boot_crc);
         remaining -= chunk;
     }
-    if ((~crc) != expected_crc) {
+    /* A wrong boot_crc32 would pass here and then fail in Stage 2 at every boot. */
+    if ((~crc) != expected_crc || (boot_bytes != 0u && (~boot_crc) != expected_boot_crc)) {
         out->fail = RB_MIRROR_FAIL_CRC;
         return;
     }
@@ -142,7 +165,18 @@ bool rb_mirror_copy(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide src,
         (uint64_t)src_state->sectors * BOOT_SECTOR_SIZE > dst.max_bytes) {
         return false;
     }
-    for (uint32_t s = 0u; s < src_state->sectors; s++) {
+    /*
+     * The header sector goes last. Stage 2 boots a firmware slot on its header and boot range
+     * alone, so a copy that stopped after those would leave a slot that boots with part of its
+     * payload missing. Wiping the header first keeps the side invalid until it is whole.
+     */
+    memset(buf, 0, BOOT_SECTOR_SIZE);
+    if (!io->write(io->ctx, dst.lba, buf)) {
+        dst_out->fail = RB_MIRROR_FAIL_WRITE;
+        return false;
+    }
+    for (uint32_t i = 0u; i < src_state->sectors; i++) {
+        uint32_t s = (i + 1u) % src_state->sectors; /* 1, 2, ... and then the header, 0 */
         poll_io(io);
         if (!io->read(io->ctx, src.lba + s, buf)) {
             return false; /* dst_out stays "read error" */

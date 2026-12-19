@@ -302,16 +302,19 @@ static uint32_t load_firmware_slot(const BootRegion *slot, uint32_t handoff_r0)
         }
     }
 
-    /* Stream [512 .. image_size) once: compute full body CRC-32 and scatter segments into RAM. */
+    /*
+     * Stream the boot range [512 .. boot_size) once: CRC-32 it and scatter the segments into RAM.
+     * The rest of the image is the firmware's own to check; recovery verifies all of it.
+     */
     uint32_t file_pos = BOOT_SECTOR_SIZE;
     uint32_t sector = slot->start_lba + 1u;
     uint32_t crc_state = 0xFFFFFFFFu;
-    while (file_pos < hdr.image_size) {
+    while (file_pos < hdr.boot_size) {
         rb_wdt_kick();
         if (!rb_emmc_read_sectors(sector++, 1u, sector_buf)) {
             return BOOT_HANDOFF_REASON_READ;
         }
-        uint32_t avail = hdr.image_size - file_pos;
+        uint32_t avail = hdr.boot_size - file_pos;
         uint32_t chunk = avail < BOOT_SECTOR_SIZE ? avail : BOOT_SECTOR_SIZE;
         crc_state = rb_crc32_ieee_update(crc_state, sector_buf, chunk);
 
@@ -332,7 +335,7 @@ static uint32_t load_firmware_slot(const BootRegion *slot, uint32_t handoff_r0)
         }
         file_pos += chunk;
     }
-    if ((~crc_state) != hdr.body_crc32) {
+    if ((~crc_state) != hdr.boot_crc32) {
         return BOOT_HANDOFF_REASON_CRC;
     }
 

@@ -15,6 +15,8 @@
  * Rules kept by this library:
  * - An update writes an invalid side first, otherwise B, then copies the written side over the
  *   other one. A valid A therefore stays bootable until B holds a verified copy of the new image.
+ * - A side is written header last, behind a wiped header: Stage 2 boots a firmware slot on its
+ *   header and boot range alone, so a side must not look bootable before all of it is there.
  * - Repair copies the only valid side over the invalid one. When both are valid but differ, B is
  *   the newer one (it is written first), so B is copied over A.
  * - Nothing is written while either side reads with an error: a side that cannot be read may still
@@ -113,7 +115,8 @@ bool rb_mirror_complete_update(const RbMirrorIo *io, RbMirrorKind kind,
                                uint8_t *buf, RbMirrorState *written_state,
                                RbMirrorState *other_state, RbMirrorVerifiedFn verified);
 
-/* Copy the image described by src_state from src to dst, then verify dst against it. */
+/* Copy the image described by src_state from src to dst, its header sector last, then verify
+ * dst against it. */
 bool rb_mirror_copy(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide src,
                     const RbMirrorState *src_state, RbMirrorSide dst, uint8_t *buf,
                     RbMirrorState *dst_out);

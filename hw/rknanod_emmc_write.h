@@ -14,6 +14,11 @@
  * Accumulates UF2 payload chunks (1..476 bytes at arbitrary 4-byte-aligned offsets, including
  * writes straddling 512-byte boundaries) into aligned 512-byte eMMC sector writes, performing
  * read-modify-write only when a sector is partially written before flushing.
+ *
+ * The sector at base_lba, the image's header, goes to the card last. The first flush wipes the
+ * header already there; the new one is kept in head_buf until rb_sector_stream_commit(). Stage 2
+ * boots a firmware slot on its header and boot range alone, so a slot must not carry a valid
+ * header before the rest of the image is written: a stream that stops leaves the slot invalid.
  */
 typedef struct RbSectorStream {
     RbEmmcPart part;
@@ -22,6 +27,9 @@ typedef struct RbSectorStream {
     uint16_t pending_count; /* 0 = clean, 1..511 = partial (RMW on flush), 512 = full */
     uint8_t pending_dirty[BOOT_SECTOR_SIZE / 8u]; /* 1 bit per byte of pending_buf */
     uint8_t pending_buf[BOOT_SECTOR_SIZE] __attribute__((aligned(4)));
+    bool head_wiped; /* the sector at base_lba has been zeroed on the card */
+    bool head_held;  /* head_buf holds the new header, not yet on the card */
+    uint8_t head_buf[BOOT_SECTOR_SIZE] __attribute__((aligned(4)));
 } RbSectorStream;
 
 /*
@@ -43,8 +51,12 @@ void rb_sector_stream_reset(RbSectorStream *s);
 bool rb_sector_stream_write(RbSectorStream *s, uint32_t offset, const uint8_t *data,
                             uint32_t length);
 
-/* Flush any buffered partial sector via read-modify-write. */
+/* Flush any buffered partial sector via read-modify-write. The header sector is not written
+ * here but kept for rb_sector_stream_commit(). */
 bool rb_sector_stream_flush(RbSectorStream *s);
+
+/* End the stream: flush, then write the header sector. False if no header was streamed. */
+bool rb_sector_stream_commit(RbSectorStream *s);
 
 #if defined(RB_ALLOW_IDB_WRITE) && RB_ALLOW_IDB_WRITE
 /*

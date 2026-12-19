@@ -84,6 +84,9 @@ static uint32_t dry_body_end = 0u;
 static uint32_t dry_expected_addr = BOOT_SECTOR_SIZE;
 static uint32_t dry_expected_crc = 0u;
 static uint32_t dry_crc = 0xFFFFFFFFu;
+static uint32_t dry_boot_end = 0u; /* firmware only: end of the range Stage 2 loads and checks */
+static uint32_t dry_expected_boot_crc = 0u;
+static uint32_t dry_boot_crc = 0xFFFFFFFFu;
 static bool dry_out_of_order = false;
 #else
 static RbSectorStream sector_stream;
@@ -190,6 +193,9 @@ static void dry_stream_reset(void)
     dry_expected_addr = BOOT_SECTOR_SIZE;
     dry_expected_crc = 0u;
     dry_crc = 0xFFFFFFFFu;
+    dry_boot_end = 0u;
+    dry_expected_boot_crc = 0u;
+    dry_boot_crc = 0xFFFFFFFFu;
     dry_out_of_order = false;
 }
 
@@ -227,6 +233,8 @@ static void dry_stream_feed(uint32_t family_id, const RbUf2Block *blk)
                     dry_hdr_ok = true;
                     dry_body_end = hdr.image_size;
                     dry_expected_crc = hdr.body_crc32;
+                    dry_boot_end = hdr.boot_size;
+                    dry_expected_boot_crc = hdr.boot_crc32;
                 }
             }
         }
@@ -246,7 +254,15 @@ static void dry_stream_feed(uint32_t family_id, const RbUf2Block *blk)
     }
     uint32_t remain = dry_body_end - addr;
     uint32_t chunk = len < remain ? len : remain;
-    dry_crc = rb_crc32_ieee_update(dry_crc, data, chunk);
+    /* The boot range starts where the body does, so its CRC is the running CRC at its end. */
+    if (addr < dry_boot_end && dry_boot_end - addr <= chunk) {
+        uint32_t head = dry_boot_end - addr;
+        dry_crc = rb_crc32_ieee_update(dry_crc, data, head);
+        dry_boot_crc = dry_crc;
+        dry_crc = rb_crc32_ieee_update(dry_crc, data + head, chunk - head);
+    } else {
+        dry_crc = rb_crc32_ieee_update(dry_crc, data, chunk);
+    }
     dry_expected_addr += chunk;
 }
 #else
@@ -363,7 +379,7 @@ static void on_side_verified(const RbMirrorState *written_state)
 
 static bool verify_and_mirror(RbMirrorKind kind)
 {
-    if (!rb_sector_stream_flush(&sector_stream)) {
+    if (!rb_sector_stream_commit(&sector_stream)) { /* the header sector goes on last */
         return false;
     }
     RbMirrorIo io = mirror_io(kind);
@@ -701,7 +717,8 @@ static void handle_uf2_block(const uint8_t raw[RB_UF2_BLOCK_BYTES])
         dry_stream_feed(active_family, &blk);
         if (st == RB_UF2_COMPLETE) {
             bool ok = dry_hdr_ok && (dry_expected_addr == dry_body_end) &&
-                      ((~dry_crc) == dry_expected_crc);
+                      ((~dry_crc) == dry_expected_crc) &&
+                      (dry_boot_end == 0u || (~dry_boot_crc) == dry_expected_boot_crc);
             if (dry_out_of_order) {
                 log_line("E: dry-run needs UF2 blocks in address order");
             } else if (!ok) {

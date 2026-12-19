@@ -403,7 +403,7 @@ static bool on_complete(void *ctx, RbDriveTarget target, uint32_t total_bytes)
     (void)ctx;
     (void)target;
     (void)total_bytes;
-    if (!rb_sector_stream_flush(&sector_stream)) {
+    if (!rb_sector_stream_commit(&sector_stream)) { /* the header sector goes on last */
         record_session_error("E: eMMC flush failed");
         return false;
     }

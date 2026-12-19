@@ -34,8 +34,23 @@ typedef struct Disk {
     int bad_reads_left;
 } Disk;
 
+typedef enum RunMode {
+    RUNS_OFF = 0, /* the io offers no run reads */
+    RUNS_GOOD,    /* run reads behave like single reads */
+    RUNS_FAIL,    /* every run read reports an error */
+    RUNS_CORRUPT  /* run reads succeed but return a flipped byte */
+} RunMode;
+
+enum {
+    RUN_SECTORS = 2u /* smaller than a body, so a check takes several runs and a short tail */
+};
+
 static Disk disk;
 static uint8_t scratch[BOOT_SECTOR_SIZE] __attribute__((aligned(4)));
+static uint8_t run_buf[RUN_SECTORS * BOOT_SECTOR_SIZE] __attribute__((aligned(4)));
+static RunMode run_mode = RUNS_OFF;
+static uint32_t run_reads;
+static uint32_t run_reads_of_one; /* a run asked for a single sector: a plain read should do it */
 
 static bool disk_read(void *ctx, uint32_t lba, void *buf)
 {
@@ -50,6 +65,26 @@ static bool disk_read(void *ctx, uint32_t lba, void *buf)
         return false;
     }
     memcpy(buf, disk.sec[lba], BOOT_SECTOR_SIZE);
+    return true;
+}
+
+static bool disk_read_run(void *ctx, uint32_t lba, uint32_t count, void *buf)
+{
+    run_reads++;
+    if (count < 2u) {
+        run_reads_of_one++;
+    }
+    if (run_mode == RUNS_FAIL || count > RUN_SECTORS) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        if (!disk_read(ctx, lba + i, (uint8_t *)buf + i * BOOT_SECTOR_SIZE)) {
+            return false;
+        }
+    }
+    if (run_mode == RUNS_CORRUPT) {
+        ((uint8_t *)buf)[count * BOOT_SECTOR_SIZE - 1u] ^= 0x40u;
+    }
     return true;
 }
 
@@ -81,7 +116,12 @@ static const RbMirrorSide sides[RB_MIRROR_SIDES] = {
 
 static RbMirrorIo make_io(void)
 {
-    RbMirrorIo io = {NULL, BOOT_MODEL_ECHO_8GB, disk_read, disk_write, NULL};
+    RbMirrorIo io = {NULL, BOOT_MODEL_ECHO_8GB, disk_read, disk_write, NULL, NULL, NULL, 0u};
+    if (run_mode != RUNS_OFF) {
+        io.read_run = disk_read_run;
+        io.run_buf = run_buf;
+        io.run_sectors = RUN_SECTORS;
+    }
     return io;
 }
 
@@ -575,12 +615,70 @@ static void run_kind(RbMirrorKind kind)
 
 static void test_firmware_slots(void)
 {
+    run_mode = RUNS_OFF;
     run_kind(RB_MIRROR_FIRMWARE);
+    run_mode = RUNS_GOOD;
+    run_kind(RB_MIRROR_FIRMWARE);
+    run_mode = RUNS_OFF;
 }
 
 static void test_recovery_copies(void)
 {
+    run_mode = RUNS_OFF;
     run_kind(RB_MIRROR_RECOVERY);
+    run_mode = RUNS_GOOD;
+    run_kind(RB_MIRROR_RECOVERY);
+    run_mode = RUNS_OFF;
+}
+
+/* A check in runs gives the same answer as one sector by sector, and a run that fails or returns
+ * wrong data costs a second, sector-by-sector check, never a good copy. */
+static void test_checks_in_runs_fall_back_to_single_sectors(void)
+{
+    static const RunMode modes[] = {RUNS_GOOD, RUNS_FAIL, RUNS_CORRUPT};
+    for (size_t m = 0u; m < sizeof(modes) / sizeof(modes[0]); m++) {
+        for (int k = 0; k < 2; k++) {
+            RbMirrorKind kind = k == 0 ? RB_MIRROR_FIRMWARE : RB_MIRROR_RECOVERY;
+            build_image(kind, "old", 0x11u, 0x03004000u, img_old);
+            build_image(kind, "new", 0x5Au, 0x03004000u, img_new);
+            run_mode = modes[m];
+            reset_disk(C_NEW, C_BAD);
+            RbMirrorIo io = make_io();
+            run_reads = 0u;
+            run_reads_of_one = 0u;
+            RbMirrorState good;
+            rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, &good);
+            CHECK(good.valid);
+            CHECK(run_reads > (modes[m] == RUNS_FAIL ? 0u : 1u));
+            /* Only a side that the runs failed on and single sectors passed says so. */
+            CHECK_EQ(modes[m] != RUNS_GOOD, good.run_fallback);
+            RbMirrorState bad;
+            rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_B], scratch, &bad);
+            CHECK(!bad.valid);
+            CHECK_EQ(RB_MIRROR_FAIL_CRC, bad.fail);
+            CHECK(!bad.run_fallback);
+            /* The body ends in a sector by itself, which is read singly, not as a run of one. */
+            CHECK_EQ(0u, run_reads_of_one);
+
+            /* A header read that fails once is no fault of the runs: none had been read yet. */
+            run_mode = RUNS_GOOD;
+            reset_disk(C_NEW, C_BAD);
+            disk.bad_read_lba = sides[RB_MIRROR_SIDE_A].lba;
+            disk.bad_reads_left = 1;
+            RbMirrorState retried;
+            rb_mirror_check(&io, kind, sides[RB_MIRROR_SIDE_A], scratch, &retried);
+            CHECK(retried.valid);
+            CHECK(!retried.run_fallback);
+            run_mode = RUNS_OFF;
+            RbMirrorIo plain = make_io();
+            RbMirrorState single;
+            rb_mirror_check(&plain, kind, sides[RB_MIRROR_SIDE_A], scratch, &single);
+            CHECK(single.valid);
+            CHECK(!single.run_fallback);
+            CHECK_EQ(single.body_crc32, good.body_crc32);
+            CHECK_EQ(single.sectors, good.sectors);
+        }
+    }
 }
 
 int main(void)
@@ -588,5 +686,6 @@ int main(void)
     RUN_TEST(test_plan_and_first_write);
     RUN_TEST(test_firmware_slots);
     RUN_TEST(test_recovery_copies);
+    RUN_TEST(test_checks_in_runs_fall_back_to_single_sectors);
     return rb_test_failures == 0 ? 0 : 1;
 }

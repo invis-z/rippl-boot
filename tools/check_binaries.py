@@ -5,10 +5,12 @@ Checks:
 1. Sizes: stage1.bin and stage2.bin fit their ID block sectors (less the RK26 tag),
    recovery_8gb.bin fits a boot0 recovery copy, ramrun.bin and ramrun_dryrun.bin fit a ROM
    maskrom download, MASKROM.IMG stays under 64 KiB, and idb_copy.bin is exactly 34 sectors.
-2. Symbol isolation: stage2.elf links no eMMC write, ID block, layout or TinyUSB code
-   (rb_emmc_write*, rb_sector_stream*, rb_idb_*, rb_layout_*, tud_*); recovery.elf no ID block
-   or layout code; ramrun_dryrun.elf no eMMC write code; maskrom_stub.elf no eMMC, ID block or
-   TinyUSB code; ramrun.elf does link the ID block writer and verifiers.
+2. Symbol isolation: stage2.elf links no eMMC write, multi-block read, ID block, layout or
+   TinyUSB code (rb_emmc_write*, rb_emmc_read_run, rb_sector_stream*, rb_idb_*,
+   rb_layout_*, tud_*); recovery.elf no ID block or layout code; ramrun.elf and
+   ramrun_dryrun.elf no multi-block read code, and ramrun_dryrun.elf no eMMC write code;
+   maskrom_stub.elf no eMMC, ID block or TinyUSB code; ramrun.elf does link the ID block writer
+   and verifiers.
 3. Every ELF is pure Cortex-M3 Thumb-2.
 4. Control flow of stage2.elf: every loop (strongly connected component) has an exit edge, so
    no loop is an unconditional spin. This does not show an exit is ever taken: a poll with no
@@ -46,7 +48,9 @@ NORETURN_FUNCS = {
     "boot_recovery_or_maskrom",
 }
 
+MULTI_BLOCK_READ = ("rb_emmc_read_run", "dwmmc_read_run")  # recovery only
 STAGE2_FORBIDDEN = ("rb_emmc_write", "rb_sector_stream", "rb_idb_", "rb_layout_", "tud_")
+STAGE2_FORBIDDEN += MULTI_BLOCK_READ
 
 Insn = tuple[int, str, str]  # (address, mnemonic, operands)
 
@@ -317,10 +321,16 @@ def check_device_dir(device_dir: Path) -> list[str]:
         if req not in ramrun_syms:
             errors.append(f"expected symbol missing from ramrun.elf: {req}")
 
+    for s in sorted(ramrun_syms):
+        if any(tok in s for tok in MULTI_BLOCK_READ):
+            errors.append(f"multi-block read symbol in ramrun.elf: {s}")
+
     dryrun_syms = get_symbols(device_dir / "ramrun_dryrun.elf")
     for s in sorted(dryrun_syms):
         if any(tok in s for tok in ("rb_emmc_write", "rb_sector_stream")):
             errors.append(f"forbidden eMMC write symbol in ramrun_dryrun.elf: {s}")
+        if any(tok in s for tok in MULTI_BLOCK_READ):
+            errors.append(f"multi-block read symbol in ramrun_dryrun.elf: {s}")
 
     stub_syms = get_symbols(device_dir / "maskrom_stub.elf")
     for s in sorted(stub_syms):

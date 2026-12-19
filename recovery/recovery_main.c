@@ -138,6 +138,22 @@ static bool mirror_io_read(void *ctx, uint32_t lba, void *buf)
     return rb_emmc_select_part(part) && rb_emmc_read_sectors(lba, 1u, buf);
 }
 
+/* Sectors per multi-block read when checking a mirror: 16 KiB of RAM, a CMD18 per 32 sectors. */
+enum {
+    MIRROR_RUN_SECTORS = 32u
+};
+
+_Static_assert((uint32_t)MIRROR_RUN_SECTORS <= (uint32_t)RB_EMMC_RUN_MAX_SECTORS,
+               "a mirror run is one CMD18");
+
+static uint8_t mirror_run_buf[MIRROR_RUN_SECTORS * BOOT_SECTOR_SIZE] __attribute__((aligned(4)));
+
+static bool mirror_io_read_run(void *ctx, uint32_t lba, uint32_t count, void *buf)
+{
+    RbEmmcPart part = *(const RbEmmcPart *)ctx;
+    return rb_emmc_select_part(part) && rb_emmc_read_run(lba, count, buf);
+}
+
 static bool mirror_io_write(void *ctx, uint32_t lba, const void *buf)
 {
     RbEmmcPart part = *(const RbEmmcPart *)ctx;
@@ -160,6 +176,9 @@ static RbMirrorIo mirror_io(RbMirrorKind kind)
         .read = mirror_io_read,
         .write = mirror_io_write,
         .poll = mirror_io_poll,
+        .read_run = mirror_io_read_run,
+        .run_buf = mirror_run_buf,
+        .run_sectors = MIRROR_RUN_SECTORS,
     };
     return io;
 }
@@ -398,6 +417,16 @@ static void side_line(char *line, uint32_t cap, const char *prefix, RbMirrorKind
     (void)str_append(line, pos, cap, suffix);
 }
 
+/* A side passed its check only sector by sector, after the check in runs had failed. */
+static void warn_run_fallback(RbMirrorKind kind, RbMirrorSideId side, const RbMirrorState *st)
+{
+    if (st->run_fallback) {
+        char line[BOOT_LOG_LINE_MAX + 1u];
+        side_line(line, sizeof(line), "W: ", kind, side, " fast read failed, used single reads");
+        ui_log(RB_TERM_WARN, line);
+    }
+}
+
 static bool on_complete(void *ctx, RbDriveTarget target, uint32_t total_bytes)
 {
     (void)ctx;
@@ -420,8 +449,8 @@ static void fail_update(const char *line)
 /* The written side verified: say so, and that the copy to the other side starts. */
 static void on_side_verified(const RbMirrorState *written_state)
 {
-    (void)written_state;
     char line[BOOT_LOG_LINE_MAX + 1u];
+    warn_run_fallback(target_kind, target_side, written_state);
     side_line(line, sizeof(line), "OK: ", target_kind, target_side, " written and verified");
     ui_log(RB_TERM_OK, line);
     side_line(line, sizeof(line), "Copying to ", target_kind, other_side(target_side), "...");
@@ -449,6 +478,7 @@ static void finish_update(void)
         return;
     }
     states[dst] = dst_state;
+    warn_run_fallback(target_kind, dst, &dst_state);
     if (!done) {
         side_line(line, sizeof(line), "E: ", target_kind, dst, " copy failed");
         fail_update(line);
@@ -644,6 +674,8 @@ static bool repair_pair(RbMirrorKind kind, const char **status)
     bool ok = rb_mirror_repair(&io, kind, mirror_sides(kind), sector_buf, &rep);
     states[RB_MIRROR_SIDE_A] = rep.before[RB_MIRROR_SIDE_A];
     states[RB_MIRROR_SIDE_B] = rep.before[RB_MIRROR_SIDE_B];
+    warn_run_fallback(kind, RB_MIRROR_SIDE_A, &rep.before[RB_MIRROR_SIDE_A]);
+    warn_run_fallback(kind, RB_MIRROR_SIDE_B, &rep.before[RB_MIRROR_SIDE_B]);
     switch (rep.plan) {
     case RB_MIRROR_IN_SYNC:
         *status = "OK";
@@ -681,6 +713,7 @@ static bool repair_pair(RbMirrorKind kind, const char **status)
     (void)str_append(line, pos, sizeof(line), side_name(kind, src));
     ui_log(RB_TERM_WARN, line);
     states[dst] = rep.after;
+    warn_run_fallback(kind, dst, &rep.after);
     if (ok) {
         *status = "REPAIRED";
         side_line(line, sizeof(line), "OK: ", kind, dst, " repaired");
@@ -708,8 +741,10 @@ static void repair_mirrors(void)
 {
     uint32_t guard = recovery_guard_ticks;
     recovery_guard_ticks = 0u;
+    ui_log(RB_TERM_NORMAL, "Checking recovery copies...");
     bool copied = repair_pair(RB_MIRROR_RECOVERY, &rec_mirror_str);
     if (fw_layout_ok) {
+        ui_log(RB_TERM_NORMAL, "Checking firmware slots...");
         copied = repair_pair(RB_MIRROR_FIRMWARE, &fw_mirror_str) || copied;
     } else {
         mark_layout_missing();
@@ -732,6 +767,7 @@ static void recheck_read_errors(RbMirrorKind kind)
     for (uint32_t i = 0u; i < RB_MIRROR_SIDES; i++) {
         if (states[i].fail == RB_MIRROR_FAIL_READ) {
             rb_mirror_check(&io, kind, mirror_sides(kind)[i], sector_buf, &states[i]);
+            warn_run_fallback(kind, (RbMirrorSideId)i, &states[i]);
             rechecked = true;
         }
     }
@@ -938,6 +974,50 @@ static void load_previous_log(void)
     }
 }
 
+static void spin(uint32_t loops)
+{
+    for (volatile uint32_t i = 0u; i < loops; i++) {
+        __asm__ volatile("nop");
+    }
+}
+
+/*
+ * Run Core 0 at 200 MHz (PLL VCO 1200 MHz: REFDIV 2, FBDIV 100, POSTDIV 3 and 2; PCLK = HCLK/4 =
+ * 50 MHz; the GRF core speed bits for >= 180 MHz), the setting Rippl runs on this player. The
+ * eMMC clock comes from the crystal and the display is bit-banged over APB, so neither changes;
+ * the image check's CRC and FIFO reads take about half as long. If the PLL does not lock, Core 0
+ * stays on the 24 MHz crystal, which everything here also handles.
+ */
+static void clock_200mhz(void)
+{
+    rb_reg_write(RB_CRU_MODE_CON, 0x3F000000u); /* crystal divider 1 */
+    rb_reg_write(RB_CRU_MODE_CON, 0x00010000u); /* run from the 24 MHz crystal */
+    rb_reg_write(RB_CRU_CLKSEL0, 0xFFFF0000u);  /* core divider 1 */
+    rb_reg_write(RB_CRU_CLKSEL1, 0x03000000u);  /* PCLK = HCLK */
+    rb_reg_write(RB_CRU_PLL_CON1, 0x80008000u);
+    rb_reg_write(RB_CRU_PLL_CON1, 0x40004000u); /* power the PLL down */
+    rb_reg_write(RB_CRU_PLL_CON2, 0x08000000u);
+    rb_reg_write(RB_CRU_PLL_CON0, 0xFFFF3064u); /* POSTDIV1 = 3, FBDIV = 100 */
+    rb_reg_write(RB_CRU_PLL_CON1, 0x11FF1082u); /* integer mode, POSTDIV2 = 2, REFDIV = 2 */
+    rb_reg_write(RB_CRU_PLL_CON2, rb_reg_read(RB_CRU_PLL_CON2) & 0x0F000000u);
+    rb_reg_write(RB_CRU_PLL_CON1, 0x40000000u);   /* power the PLL up */
+    rb_reg_write(RB_GRF_INTER_CON0, 0x30403040u); /* core speed bits for >= 180 MHz */
+    rb_reg_write(RB_GRF_INTER_CON0, 0xC0000000u); /* bus speed bits stay slow below 300 MHz */
+    for (uint32_t i = 0u; i < 200000u; i++) {
+        if ((rb_reg_read(RB_CRU_PLL_CON1) & (1u << 10)) != 0u) {
+            rb_reg_write(RB_CRU_CLKSEL0, 0xFFFF0000u);
+            spin(240u);
+            rb_reg_write(RB_CRU_CLKSEL1, 0x03000200u); /* PCLK = HCLK/4 (50 MHz) */
+            spin(240u);
+            rb_reg_write(RB_CRU_MODE_CON, 0x00010001u); /* run from the PLL */
+            return;
+        }
+    }
+    rb_reg_write(RB_CRU_PLL_CON2, rb_reg_read(RB_CRU_PLL_CON2) | 0x0D000000u);
+    rb_reg_write(RB_CRU_PLL_CON1, 0x40004000u);
+    rb_reg_write(RB_GRF_INTER_CON0, 0x30400000u);
+}
+
 void recovery_main(void)
 {
     /* Keep power latched via GPIO2.6 and configure GPIO2.5 Power key as input. */
@@ -947,6 +1027,8 @@ void recovery_main(void)
     rb_reg_write(RB_GPIO2_DATA, rb_reg_read(RB_GPIO2_DATA) | RB_GPIO2_POWER_HOLD_BIT);
     rb_reg_write(RB_GPIO2_DIR,
                  (rb_reg_read(RB_GPIO2_DIR) | RB_GPIO2_POWER_HOLD_BIT) & ~RB_GPIO2_POWER_KEY_BIT);
+
+    clock_200mhz();
 
     /* Start calibrated 1 kHz SysTick; arm the 30 s USB guard (ROM maskrom) until a key press. */
     bool vbus_at_boot = (rb_reg_read(RB_GRF_VBUS_STATUS) & RB_GRF_VBUS_PRESENT) != 0u;

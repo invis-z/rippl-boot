@@ -27,8 +27,14 @@ static const dwc2_controller_t _dwc2_controller[] = {
      .otg_dfifo_depth = 576u},
 };
 
+/* Busy-wait loops sized for 96 MHz; longer when Core 0 runs faster (recovery's 200 MHz), never
+ * shorter, so the 24 MHz RAM-run keeps its waits. */
 static inline void rb_dwc2_delay_loops(uint32_t count)
 {
+    uint32_t khz = rb_core_khz();
+    if (khz > 96000u) {
+        count *= (khz + 95999u) / 96000u;
+    }
     for (volatile uint32_t i = 0u; i < count; i++) {
         __asm__ volatile("nop");
     }

@@ -31,6 +31,11 @@ static void reset_state(RbMirrorState *out)
     out->fail = RB_MIRROR_FAIL_READ;
 }
 
+static bool has_runs(const RbMirrorIo *io)
+{
+    return io->read_run != NULL && io->run_buf != NULL && io->run_sectors > 1u;
+}
+
 /*
  * CRC a chunk of the body that starts `done` bytes into it. A firmware image's boot range is the
  * body's first boot_bytes, so its CRC is this same running CRC as it stands at that point:
@@ -41,15 +46,16 @@ static uint32_t crc_body_chunk(uint32_t crc, const uint8_t *data, uint32_t chunk
 {
     if (done < boot_bytes && boot_bytes - done <= chunk) {
         uint32_t head = boot_bytes - done;
-        crc = rb_crc32_ieee_update(crc, data, head);
+        crc = rb_crc32_ieee_update_fast(crc, data, head);
         *boot_crc = crc;
-        return rb_crc32_ieee_update(crc, data + head, chunk - head);
+        return rb_crc32_ieee_update_fast(crc, data + head, chunk - head);
     }
-    return rb_crc32_ieee_update(crc, data, chunk);
+    return rb_crc32_ieee_update_fast(crc, data, chunk);
 }
 
+/* One pass over a side. *ran_runs is set once a read in runs has been tried. */
 static void check_once(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide side, uint8_t *buf,
-                       RbMirrorState *out)
+                       bool runs, bool *ran_runs, RbMirrorState *out)
 {
     reset_state(out);
     if (!io->read(io->ctx, side.lba, buf)) {
@@ -92,13 +98,25 @@ static void check_once(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide sid
     uint32_t lba = side.lba + 1u;
     while (remaining > 0u) {
         poll_io(io);
-        if (!io->read(io->ctx, lba++, buf)) {
+        uint32_t sectors = (remaining + BOOT_SECTOR_SIZE - 1u) / BOOT_SECTOR_SIZE;
+        uint32_t count = runs ? (sectors < io->run_sectors ? sectors : io->run_sectors) : 1u;
+        uint8_t *data = runs ? io->run_buf : buf;
+        bool read;
+        if (count > 1u) {
+            *ran_runs = true;
+            read = io->read_run(io->ctx, lba, count, data);
+        } else {
+            read = io->read(io->ctx, lba, data); /* a last sector alone needs no run */
+        }
+        if (!read) {
             out->fail = RB_MIRROR_FAIL_READ;
             return;
         }
-        uint32_t chunk = remaining < BOOT_SECTOR_SIZE ? remaining : BOOT_SECTOR_SIZE;
-        crc = crc_body_chunk(crc, buf, chunk, body_bytes - remaining, boot_bytes, &boot_crc);
+        uint32_t span = count * BOOT_SECTOR_SIZE;
+        uint32_t chunk = remaining < span ? remaining : span;
+        crc = crc_body_chunk(crc, data, chunk, body_bytes - remaining, boot_bytes, &boot_crc);
         remaining -= chunk;
+        lba += count;
     }
     /* A wrong boot_crc32 would pass here and then fail in Stage 2 at every boot. */
     if ((~crc) != expected_crc || (boot_bytes != 0u && (~boot_crc) != expected_boot_crc)) {
@@ -116,12 +134,21 @@ static void check_once(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide sid
 void rb_mirror_check(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide side, uint8_t *buf,
                      RbMirrorState *out)
 {
-    for (uint32_t attempt = 0u; attempt < RB_MIRROR_CHECK_ATTEMPTS; attempt++) {
-        check_once(io, kind, side, buf, out);
-        if (out->fail != RB_MIRROR_FAIL_READ) {
+    bool ran_runs = false;
+    if (has_runs(io)) {
+        check_once(io, kind, side, buf, true, &ran_runs, out);
+        if (out->valid || out->fail == RB_MIRROR_FAIL_HEADER) {
             return;
         }
     }
+    for (uint32_t attempt = 0u; attempt < RB_MIRROR_CHECK_ATTEMPTS; attempt++) {
+        check_once(io, kind, side, buf, false, NULL, out);
+        if (out->fail != RB_MIRROR_FAIL_READ) {
+            break;
+        }
+    }
+    /* Not when the pass in runs stopped before any run was read, as at a failed header read. */
+    out->run_fallback = out->valid && ran_runs;
 }
 
 static bool same_image(const RbMirrorState *a, const RbMirrorState *b)

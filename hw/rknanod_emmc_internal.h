@@ -67,6 +67,7 @@ enum {
     RB_MMC_SEND_STATUS = 13u,
     RB_MMC_SET_BLOCKLEN = 16u,
     RB_MMC_READ_SINGLE = 17u,
+    RB_MMC_READ_MULTIPLE = 18u,
     RB_MMC_WRITE_SINGLE = 24u,
 
     RB_MMC_RCA_ARG = 0x00010000u,
@@ -94,10 +95,36 @@ static inline bool rb_emmc_wait_clear(uint32_t addr, uint32_t mask, uint32_t lim
     return false;
 }
 
+/*
+ * The poll limits and spin counts are sized for 96 MHz. Recovery, which runs Core 0 at 200 MHz,
+ * is built with RB_EMMC_SCALE_WITH_CLOCK and multiplies them by this to wait as long (1 at
+ * 96 MHz and below, so also on its crystal fallback). Stage 2 and RAM-run never run faster than
+ * 96 MHz: for them it is the constant 1, and they carry no clock arithmetic here.
+ */
+#if defined(RB_EMMC_SCALE_WITH_CLOCK) && RB_EMMC_SCALE_WITH_CLOCK
+static inline uint32_t rb_emmc_poll_scale(void)
+{
+    uint32_t khz = rb_core_khz();
+    return khz > 96000u ? (khz + 95999u) / 96000u : 1u;
+}
+#else
+static inline uint32_t rb_emmc_poll_scale(void)
+{
+    return 1u;
+}
+#endif
+
+/* Wait for a controller bit that clears by itself (a reset, or CMD.START taken). */
+static inline bool rb_emmc_wait_clear_short(uint32_t addr, uint32_t mask)
+{
+    return rb_emmc_wait_clear(addr, mask, RB_EMMC_POLL_SHORT * rb_emmc_poll_scale());
+}
+
 /* Wait for DAT0 busy to clear with periodic watchdog kicks (~2.5+ s budget at 96 MHz). */
 static inline bool rb_emmc_wait_not_busy(void)
 {
-    for (uint32_t r = 0u; r < RB_EMMC_POLL_BUSY_ROUNDS; r++) {
+    uint32_t rounds = RB_EMMC_POLL_BUSY_ROUNDS * rb_emmc_poll_scale();
+    for (uint32_t r = 0u; r < rounds; r++) {
         rb_wdt_kick();
         if (rb_emmc_wait_clear(RB_DWMMC_STATUS, RB_DWMMC_STATUS_DATA_BUSY, RB_EMMC_POLL_CMD)) {
             return true;

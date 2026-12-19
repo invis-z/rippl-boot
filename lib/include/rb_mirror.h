@@ -57,6 +57,14 @@ typedef struct RbMirrorIo {
     bool (*read)(void *ctx, uint32_t lba, void *buf);
     bool (*write)(void *ctx, uint32_t lba, const void *buf);
     void (*poll)(void *ctx); /* optional; called between sectors of long reads and copies */
+    /*
+     * Optional: read count consecutive sectors in one go into run_buf (run_sectors long). A check
+     * reads the image body in such runs; a check that fails that way is done again sector by
+     * sector, so a fault in the run path costs time, never a good copy.
+     */
+    bool (*read_run)(void *ctx, uint32_t lba, uint32_t count, void *buf);
+    uint8_t *run_buf;
+    uint32_t run_sectors;
 } RbMirrorIo;
 
 typedef struct RbMirrorSide {
@@ -71,6 +79,7 @@ typedef struct RbMirrorState {
     uint32_t header_crc32;
     uint32_t body_crc32;
     char tag[BOOT_BUILD_TAG_BYTES]; /* build tag, or RB_MIRROR_TAG_INVALID */
+    bool run_fallback; /* valid, but only sector by sector: the check in runs had failed */
 } RbMirrorState;
 
 typedef enum RbMirrorPlan {
@@ -87,7 +96,10 @@ typedef struct RbMirrorReport {
     RbMirrorState after; /* state of the side written by the repair */
 } RbMirrorReport;
 
-/* Check one side: header, then the body CRC. A read error is retried once before it counts. */
+/* Check one side: header, then the body CRC, in runs when the io offers them. A check that fails
+ * in runs (bad CRC or read error) is done again sector by sector, and a read error there is
+ * retried once more before it counts. run_fallback says the runs failed and single sectors
+ * passed. */
 void rb_mirror_check(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide side, uint8_t *buf,
                      RbMirrorState *out);
 

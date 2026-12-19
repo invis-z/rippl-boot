@@ -25,6 +25,7 @@ static uint32_t boot_part_sectors = 0u;
 
 static void emmc_spin(uint32_t loops)
 {
+    loops *= rb_emmc_poll_scale();
     for (volatile uint32_t i = 0u; i < loops; i++) {
         __asm__ volatile("nop");
     }
@@ -35,7 +36,7 @@ static bool dwmmc_update_clock(void)
     rb_reg_write(RB_DWMMC_CMDARG, 0u);
     rb_reg_write(RB_DWMMC_CMD,
                  RB_DWMMC_CMD_START | RB_DWMMC_CMD_UPDATE_CLK | RB_DWMMC_CMD_WAIT_PRVDATA);
-    return rb_emmc_wait_clear(RB_DWMMC_CMD, RB_DWMMC_CMD_START, RB_EMMC_POLL_SHORT);
+    return rb_emmc_wait_clear_short(RB_DWMMC_CMD, RB_DWMMC_CMD_START);
 }
 
 static bool dwmmc_set_clock(uint32_t div)
@@ -65,7 +66,7 @@ static bool dwmmc_send(uint32_t index, uint32_t arg, uint32_t flags, uint32_t *r
     rb_reg_write(RB_DWMMC_CMDARG, arg);
     rb_reg_write(RB_DWMMC_CMD, RB_DWMMC_CMD_START | RB_DWMMC_CMD_USE_HOLD |
                                    (index & RB_DWMMC_CMD_INDEX_MASK) | flags);
-    if (!rb_emmc_wait_clear(RB_DWMMC_CMD, RB_DWMMC_CMD_START, RB_EMMC_POLL_SHORT)) {
+    if (!rb_emmc_wait_clear_short(RB_DWMMC_CMD, RB_DWMMC_CMD_START)) {
         return false;
     }
     /* A stop cuts a transfer short, which can raise data-path bits that mean nothing here. */
@@ -74,7 +75,8 @@ static bool dwmmc_send(uint32_t index, uint32_t arg, uint32_t flags, uint32_t *r
     if ((flags & RB_DWMMC_CMD_CHECK_CRC) == 0u) {
         err_mask &= ~(uint32_t)RB_DWMMC_RINT_RCRC;
     }
-    for (uint32_t i = 0u; i < RB_EMMC_POLL_CMD; i++) {
+    const uint32_t polls = RB_EMMC_POLL_CMD * rb_emmc_poll_scale();
+    for (uint32_t i = 0u; i < polls; i++) {
         uint32_t rint = rb_reg_read(RB_DWMMC_RINTSTS);
         if ((rint & RB_DWMMC_RINT_CD) != 0u) {
             if ((rint & err_mask) != 0u) {
@@ -97,31 +99,32 @@ static bool dwmmc_cmd(uint32_t index, uint32_t arg, uint32_t flags, uint32_t *re
     return dwmmc_send(index, arg, flags | RB_DWMMC_CMD_WAIT_PRVDATA, resp0);
 }
 
-static bool dwmmc_read_one_block(uint32_t cmd_index, uint32_t arg, uint32_t *dst_words)
+static bool dwmmc_read_blocks(uint32_t cmd_index, uint32_t arg, uint32_t count, uint32_t *dst_words)
 {
     if (!rb_emmc_wait_not_busy()) {
         return false;
     }
     rb_reg_write(RB_DWMMC_CTRL, rb_reg_read(RB_DWMMC_CTRL) | RB_DWMMC_CTRL_FIFO_RESET);
-    if (!rb_emmc_wait_clear(RB_DWMMC_CTRL, RB_DWMMC_CTRL_FIFO_RESET, RB_EMMC_POLL_SHORT)) {
+    if (!rb_emmc_wait_clear_short(RB_DWMMC_CTRL, RB_DWMMC_CTRL_FIFO_RESET)) {
         return false;
     }
     rb_reg_write(RB_DWMMC_RINTSTS, 0xFFFFFFFFu);
     rb_reg_write(RB_DWMMC_BLKSIZ, BOOT_SECTOR_SIZE);
-    rb_reg_write(RB_DWMMC_BYTCNT, BOOT_SECTOR_SIZE);
+    rb_reg_write(RB_DWMMC_BYTCNT, count * BOOT_SECTOR_SIZE);
     rb_reg_write(RB_DWMMC_CMDARG, arg);
     rb_reg_write(RB_DWMMC_CMD, RB_DWMMC_CMD_START | RB_DWMMC_CMD_USE_HOLD |
                                    RB_DWMMC_CMD_WAIT_PRVDATA | RB_DWMMC_CMD_DATA_EXPECTED |
                                    RB_DWMMC_CMD_CHECK_CRC | RB_DWMMC_CMD_RESP_EXP |
                                    (cmd_index & RB_DWMMC_CMD_INDEX_MASK));
-    if (!rb_emmc_wait_clear(RB_DWMMC_CMD, RB_DWMMC_CMD_START, RB_EMMC_POLL_SHORT)) {
+    if (!rb_emmc_wait_clear_short(RB_DWMMC_CMD, RB_DWMMC_CMD_START)) {
         return false;
     }
 
     bool cmd_checked = false;
     uint32_t words_read = 0u;
-    const uint32_t total_words = BOOT_SECTOR_SIZE / 4u;
-    for (uint32_t iter = 0u; iter < RB_EMMC_POLL_DATA && words_read < total_words; iter++) {
+    const uint32_t total_words = count * (BOOT_SECTOR_SIZE / 4u);
+    const uint32_t polls = RB_EMMC_POLL_DATA * rb_emmc_poll_scale();
+    for (uint32_t iter = 0u; iter < polls * count && words_read < total_words; iter++) {
         uint32_t rint = rb_reg_read(RB_DWMMC_RINTSTS);
         if ((rint & RB_DWMMC_RINT_ERR_MASK) != 0u) {
             return false;
@@ -140,7 +143,7 @@ static bool dwmmc_read_one_block(uint32_t cmd_index, uint32_t arg, uint32_t *dst
     if (words_read != total_words) {
         return false;
     }
-    for (uint32_t iter = 0u; iter < RB_EMMC_POLL_DATA; iter++) {
+    for (uint32_t iter = 0u; iter < polls; iter++) {
         uint32_t rint = rb_reg_read(RB_DWMMC_RINTSTS);
         if ((rint & RB_DWMMC_RINT_ERR_MASK) != 0u) {
             return false;
@@ -156,6 +159,25 @@ static bool dwmmc_read_one_block(uint32_t cmd_index, uint32_t arg, uint32_t *dst
         }
     }
     return false;
+}
+
+static bool dwmmc_read_one_block(uint32_t cmd_index, uint32_t arg, uint32_t *dst_words)
+{
+    return dwmmc_read_blocks(cmd_index, arg, 1u, dst_words);
+}
+
+/*
+ * CMD18 for count sectors, then CMD12 whether or not the read went well, then DAT0 idle. The
+ * stop goes out at once (dwmmc_send): the card is still sending, so DAT0 says nothing about busy.
+ */
+static bool dwmmc_read_run(uint32_t lba, uint32_t count, uint32_t *dst_words)
+{
+    bool read = dwmmc_read_blocks(RB_MMC_READ_MULTIPLE, lba, count, dst_words);
+    bool stopped =
+        dwmmc_send(RB_MMC_STOP_TRANSMISSION, 0u,
+                   RB_DWMMC_CMD_RESP_EXP | RB_DWMMC_CMD_CHECK_CRC | RB_DWMMC_CMD_STOP_ABORT, NULL) &&
+        rb_emmc_wait_not_busy();
+    return read && stopped;
 }
 
 uint8_t rb_emmc_current_part(void)
@@ -196,7 +218,7 @@ bool rb_emmc_wait_ready(void)
 bool rb_emmc_recover_after_error(void)
 {
     rb_reg_write(RB_DWMMC_CTRL, rb_reg_read(RB_DWMMC_CTRL) | RB_DWMMC_CTRL_RESET_ALL);
-    if (!rb_emmc_wait_clear(RB_DWMMC_CTRL, RB_DWMMC_CTRL_RESET_ALL, RB_EMMC_POLL_SHORT)) {
+    if (!rb_emmc_wait_clear_short(RB_DWMMC_CTRL, RB_DWMMC_CTRL_RESET_ALL)) {
         return false;
     }
     rb_reg_write(RB_DWMMC_RINTSTS, 0xFFFFFFFFu);
@@ -240,7 +262,7 @@ static EmmcInitResult emmc_init_once(bool bus_8bit, uint32_t *sec_count_out)
     emmc_spin(1000u);
 
     rb_reg_write(RB_DWMMC_CTRL, RB_DWMMC_CTRL_RESET_ALL);
-    if (!rb_emmc_wait_clear(RB_DWMMC_CTRL, RB_DWMMC_CTRL_RESET_ALL, RB_EMMC_POLL_SHORT)) {
+    if (!rb_emmc_wait_clear_short(RB_DWMMC_CTRL, RB_DWMMC_CTRL_RESET_ALL)) {
         return EMMC_INIT_FAILED;
     }
     rb_reg_write(RB_DWMMC_INTMASK, 0u);
@@ -394,6 +416,26 @@ bool rb_emmc_read_sectors(uint32_t lba, uint32_t count, void *buf)
             (void)rb_emmc_recover_after_error();
             return false;
         }
+    }
+    return true;
+}
+
+bool rb_emmc_read_run(uint32_t lba, uint32_t count, void *buf)
+{
+    if (current_part == RB_EMMC_PART_UNKNOWN || buf == NULL || count == 0u ||
+        count > RB_EMMC_RUN_MAX_SECTORS || ((uintptr_t)buf & 3u) != 0u ||
+        count - 1u > 0xFFFFFFFFu - lba) {
+        return false;
+    }
+    uint32_t part_limit =
+        (current_part == (uint8_t)RB_EMMC_PART_USER) ? user_part_sectors : boot_part_sectors;
+    if (lba >= part_limit || count > part_limit - lba) {
+        return false;
+    }
+    rb_wdt_kick();
+    if (!dwmmc_read_run(lba, count, buf)) {
+        (void)rb_emmc_recover_after_error();
+        return false;
     }
     return true;
 }

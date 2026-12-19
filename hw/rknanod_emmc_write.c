@@ -13,7 +13,7 @@ static bool write_one_block_raw(uint32_t lba, const uint32_t *src_words)
         return false;
     }
     rb_reg_write(RB_DWMMC_CTRL, rb_reg_read(RB_DWMMC_CTRL) | RB_DWMMC_CTRL_FIFO_RESET);
-    if (!rb_emmc_wait_clear(RB_DWMMC_CTRL, RB_DWMMC_CTRL_FIFO_RESET, RB_EMMC_POLL_SHORT)) {
+    if (!rb_emmc_wait_clear_short(RB_DWMMC_CTRL, RB_DWMMC_CTRL_FIFO_RESET)) {
         return false;
     }
     rb_reg_write(RB_DWMMC_RINTSTS, 0xFFFFFFFFu);
@@ -24,11 +24,12 @@ static bool write_one_block_raw(uint32_t lba, const uint32_t *src_words)
                                    RB_DWMMC_CMD_WAIT_PRVDATA | RB_DWMMC_CMD_WRITE_DIR |
                                    RB_DWMMC_CMD_DATA_EXPECTED | RB_DWMMC_CMD_CHECK_CRC |
                                    RB_DWMMC_CMD_RESP_EXP | RB_MMC_WRITE_SINGLE);
-    if (!rb_emmc_wait_clear(RB_DWMMC_CMD, RB_DWMMC_CMD_START, RB_EMMC_POLL_SHORT)) {
+    if (!rb_emmc_wait_clear_short(RB_DWMMC_CMD, RB_DWMMC_CMD_START)) {
         return false;
     }
+    const uint32_t scale = rb_emmc_poll_scale();
     bool cmd_done = false;
-    for (uint32_t iter = 0u; iter < RB_EMMC_POLL_CMD; iter++) {
+    for (uint32_t iter = 0u; iter < RB_EMMC_POLL_CMD * scale; iter++) {
         uint32_t rint = rb_reg_read(RB_DWMMC_RINTSTS);
         if ((rint & RB_DWMMC_RINT_ERR_MASK) != 0u) {
             return false;
@@ -47,7 +48,7 @@ static bool write_one_block_raw(uint32_t lba, const uint32_t *src_words)
 
     uint32_t written = 0u;
     const uint32_t total_words = BOOT_SECTOR_SIZE / 4u;
-    for (uint32_t iter = 0u; iter < RB_EMMC_POLL_DATA && written < total_words; iter++) {
+    for (uint32_t iter = 0u; iter < RB_EMMC_POLL_DATA * scale && written < total_words; iter++) {
         uint32_t rint = rb_reg_read(RB_DWMMC_RINTSTS);
         if ((rint & RB_DWMMC_RINT_ERR_MASK) != 0u) {
             return false;
@@ -60,7 +61,8 @@ static bool write_one_block_raw(uint32_t lba, const uint32_t *src_words)
     if (written != total_words) {
         return false;
     }
-    for (uint32_t r = 0u; r < RB_EMMC_POLL_BUSY_ROUNDS; r++) {
+    /* The card programs the block here: the same budget as rb_emmc_wait_not_busy(). */
+    for (uint32_t r = 0u; r < RB_EMMC_POLL_BUSY_ROUNDS * scale; r++) {
         rb_wdt_kick();
         for (uint32_t iter = 0u; iter < RB_EMMC_POLL_CMD; iter++) {
             uint32_t rint = rb_reg_read(RB_DWMMC_RINTSTS);

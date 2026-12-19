@@ -46,11 +46,35 @@ static void test_rk_crc32_streaming_matches_oneshot(void)
     CHECK_EQ(oneshot, s);
 }
 
+static void test_fast_ieee_crc32_matches_the_nibble_table(void)
+{
+    uint8_t data[1031];
+    uint32_t x = 0x12345678u;
+    for (size_t i = 0u; i < sizeof(data); i++) {
+        x = x * 1103515245u + 12345u;
+        data[i] = (uint8_t)(x >> 16);
+    }
+    for (size_t len = 0u; len <= sizeof(data); len += 97u) {
+        uint32_t small = rb_crc32_ieee_update(0xFFFFFFFFu, data, len);
+        CHECK_EQ(small, rb_crc32_ieee_update_fast(0xFFFFFFFFu, data, len));
+        uint32_t split = rb_crc32_ieee_update_fast(0xFFFFFFFFu, data, len / 3u);
+        split = rb_crc32_ieee_update_fast(split, data + len / 3u, len - len / 3u);
+        CHECK_EQ(small, split);
+    }
+    for (size_t start = 0u; start < 4u; start++) {
+        uint32_t small = rb_crc32_ieee_update(0xFFFFFFFFu, data + start, 101u);
+        CHECK_EQ(small, rb_crc32_ieee_update_fast(0xFFFFFFFFu, data + start, 101u));
+    }
+    const uint8_t check[] = "123456789";
+    CHECK_EQ(0xCBF43926u, ~rb_crc32_ieee_update_fast(0xFFFFFFFFu, check, 9u));
+}
+
 int main(void)
 {
     RUN_TEST(test_ieee_crc32_known_vector);
     RUN_TEST(test_crc16_ccitt_empty_sector_matches_idb);
     RUN_TEST(test_rk_rc4_magic_round_trip);
     RUN_TEST(test_rk_crc32_streaming_matches_oneshot);
+    RUN_TEST(test_fast_ieee_crc32_matches_the_nibble_table);
     return rb_test_failures == 0 ? 0 : 1;
 }

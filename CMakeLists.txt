@@ -94,6 +94,7 @@ add_custom_command(
 
 add_library(rippl_boot_lib STATIC
     lib/rb_crc.c
+    lib/rb_crc_table.c
     lib/rb_rc4.c
     lib/rb_boot_info.c
     lib/rb_boot_log.c
@@ -226,6 +227,7 @@ if(CMAKE_CROSSCOMPILING)
     target_compile_definitions(recovery.elf PRIVATE
         RB_VERSION_NUM="${PROJECT_VERSION}"
         RB_GIT_HASH="${RB_GIT_HASH}"
+        RB_EMMC_SCALE_WITH_CLOCK=1 # recovery alone runs faster than 96 MHz
     )
     target_compile_options(recovery.elf PRIVATE ${RB_WARN_FLAGS} ${RB_ARCH_FLAGS})
     target_link_options(recovery.elf PRIVATE

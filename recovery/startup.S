@@ -49,6 +49,8 @@ recovery_vectors:
     .global recovery_reset
 recovery_reset:
     cpsid i
+    /* Keep Stage 2's handoff word (r0) for recovery_main; r4 survives the set-up below. */
+    mov r4, r0
     /* Hold DesignWare APB watchdog in CRU soft reset until explicitly needed. */
     ldr r0, =RB_CRU_WDT_RESET
     ldr r1, =RB_CRU_WDT_RESET_ASSERT
@@ -69,6 +71,7 @@ recovery_reset:
     str r1, [r0]
     dsb
     isb
+    mov r0, r4
     bl recovery_main
     b recovery_jump_maskrom
 

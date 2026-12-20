@@ -156,6 +156,12 @@ BOOT_HANDOFF_REASON_READ = 2
 BOOT_HANDOFF_REASON_HEADER = 3
 BOOT_HANDOFF_REASON_CRC = 4
 
+# Stage 2 -> recovery handoff in r0 (mirrors BOOT_RECOVERY_HANDOFF_* in boot_abi.h)
+BOOT_RECOVERY_HANDOFF_MAGIC = 0x52520000
+BOOT_RECOVERY_HANDOFF_MENU_KEY = 0x00000001
+BOOT_RECOVERY_HANDOFF_FIRMWARE_ASKED = 0x00000002
+BOOT_RECOVERY_HANDOFF_NO_FIRMWARE = 0x00000003
+
 BOOT_REGION_SLOT_A = 1
 BOOT_REGION_SLOT_B = 2
 BOOT_REGION_VOLUME = 3
@@ -897,7 +903,9 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         emu.put_bytes(PART_BOOT1, BOOT1_INFO_B_SECTOR, make_boot_info(seq=9, regions=only_b))
         self._run_stage2(emu)
         self.assertEqual(jump(RECOVERY_A_ENTRY), emu.outcome)
-        self.assertEqual((0, 0), emu.handoff)
+        self.assertEqual(
+            (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_NO_FIRMWARE, 0), emu.handoff
+        )
 
         # One copy without Slot A: Stage 2 uses the other, valid copy and boots Slot A.
         emu_one = RKNanoDEmulator(target_addrs=ALL_TARGETS)
@@ -928,7 +936,9 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         self._install_standard_disk(emu_rec)
         self._run_stage2(emu_rec)
         self.assertEqual(jump(RECOVERY_A_ENTRY), emu_rec.outcome)
-        self.assertEqual((0, 0), emu_rec.handoff)
+        self.assertEqual(
+            (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_MENU_KEY, 0), emu_rec.handoff
+        )
         self.assertEqual({(PART_BOOT0, BOOT0_COPY_A_SECTOR + 1): 0}, emu_rec.read_errors)
 
     def test_stage2_sets_own_stack_whatever_sp_the_rom_leaves(self):
@@ -953,7 +963,9 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         self._run_stage2(emu)
 
         self.assertEqual(jump(RECOVERY_A_ENTRY), emu.outcome)
-        self.assertEqual((0, 0), emu.handoff)  # recovery is entered with r0 = r1 = 0
+        self.assertEqual(
+            (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_NO_FIRMWARE, 0), emu.handoff
+        )
         self.assertEqual(PART_USER, emu.emmc_part)  # back on the user area before handoff
 
     def test_corrupt_recovery_copy_a_falls_back_to_copy_b_then_maskrom(self):
@@ -964,7 +976,9 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         emu.sectors[PART_BOOT0][BOOT0_COPY_A_SECTOR + 1] = bytes(SECTOR_SIZE)
         self._run_stage2(emu)
         self.assertEqual(jump(RECOVERY_B_ENTRY), emu.outcome)
-        self.assertEqual((0, 0), emu.handoff)
+        self.assertEqual(
+            (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_MENU_KEY, 0), emu.handoff
+        )
 
         # Both copies damaged -> jumps to ROM maskrom.
         emu2 = RKNanoDEmulator(vbus=True, adc_value=ADC_MENU, target_addrs=targets)
@@ -1044,6 +1058,23 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         self._run_stage2(emu)
         self.assertEqual(jump(RECOVERY_A_ENTRY), emu.outcome)
         self.assertEqual(0, emu.pmu_handoff)
+        self.assertEqual(
+            (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_FIRMWARE_ASKED, 0), emu.handoff
+        )
+
+    def test_menu_key_wins_over_a_firmware_update_request(self):
+        emu = RKNanoDEmulator(
+            vbus=True,
+            adc_value=ADC_MENU,
+            pmu_handoff=BOOT_PMU_MAGIC_UPDATE,
+            target_addrs=ALL_TARGETS,
+        )
+        self._install_standard_disk(emu)
+        self._run_stage2(emu)
+        self.assertEqual(jump(RECOVERY_A_ENTRY), emu.outcome)
+        self.assertEqual(
+            (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_MENU_KEY, 0), emu.handoff
+        )
 
     def test_retired_alt_slot_handoff_is_ignored(self):
         emu = RKNanoDEmulator(pmu_handoff=RETIRED_PMU_MAGIC_RA, target_addrs=ALL_TARGETS)
@@ -1059,6 +1090,9 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         emu.sectors[PART_BOOT1][BOOT1_INFO_B_SECTOR] = bytes(SECTOR_SIZE)
         self._run_stage2(emu)
         self.assertEqual(jump(RECOVERY_A_ENTRY), emu.outcome)
+        self.assertEqual(
+            (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_NO_FIRMWARE, 0), emu.handoff
+        )
 
     def test_stage2_self_crc_failure_jumps_directly_to_maskrom(self):
         corrupted = bytearray(self.stage2_rom_bytes)

@@ -57,7 +57,7 @@ enum {
 volatile uint32_t recovery_ms_ticks = 0u;
 volatile uint32_t recovery_guard_ticks = 0u;
 
-void recovery_main(void);
+void recovery_main(uint32_t handoff);
 void recovery_usb_irq(void);
 void recovery_jump_maskrom(void) __attribute__((noreturn));
 
@@ -636,7 +636,8 @@ static void build_info_txt(void)
     info_txt_len = pos;
 }
 
-static void append_boot_prompt(void)
+/* Show what the slots hold and how the last session went, then the key menu if one follows. */
+static void append_boot_prompt(bool menu)
 {
     char line[BOOT_LOG_LINE_MAX + 1u];
     for (uint32_t i = 0u; i < RB_MIRROR_SIDES; i++) {
@@ -658,10 +659,12 @@ static void append_boot_prompt(void)
         rb_term_line(&term, RB_TERM_ERR, prev_last_error);
     }
 
-    rb_term_line(&term, RB_TERM_WARN, "Release keys, then choose:");
-    rb_term_line(&term, RB_TERM_NORMAL, "  \xE2\x97\x80     : USB UF2 Recovery");
-    rb_term_line(&term, RB_TERM_NORMAL, "  Play  : ROM maskrom");
-    rb_term_line(&term, RB_TERM_NORMAL, "  Power : Reboot");
+    if (menu) {
+        rb_term_line(&term, RB_TERM_WARN, "Release keys, then choose:");
+        rb_term_line(&term, RB_TERM_NORMAL, "  \xE2\x97\x80     : USB UF2 Recovery");
+        rb_term_line(&term, RB_TERM_NORMAL, "  Play  : ROM maskrom");
+        rb_term_line(&term, RB_TERM_NORMAL, "  Power : Reboot");
+    }
     rb_lcd_render_term(&term);
 }
 
@@ -1018,7 +1021,7 @@ static void clock_200mhz(void)
     rb_reg_write(RB_GRF_INTER_CON0, 0x30400000u);
 }
 
-void recovery_main(void)
+void recovery_main(uint32_t handoff)
 {
     /* Keep power latched via GPIO2.6 and configure GPIO2.5 Power key as input. */
     rb_reg_write(RB_GRF_GPIO2A_IOMUX,
@@ -1074,7 +1077,17 @@ void recovery_main(void)
 
     (void)read_adc(); /* Discard stale initial SARADC reading. */
     build_info_txt();
-    append_boot_prompt();
+    bool update_asked =
+        handoff == (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_FIRMWARE_ASKED);
+    append_boot_prompt(!update_asked);
+
+    if (update_asked) {
+        /* The firmware asked for an update: open the UF2 drive without a menu or a key. */
+        recovery_guard_ticks = 0u;
+        ui_log(RB_TERM_NORMAL, "Update requested by the firmware.");
+        ui_log(RB_TERM_NORMAL, "Power: reboot, Play: ROM maskrom"); /* no menu has said so */
+        run_usb_uf2_mode();
+    }
 
     for (;;) {
         wait_keys_released();

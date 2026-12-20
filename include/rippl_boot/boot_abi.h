@@ -78,7 +78,7 @@ enum {
  *   r0 = BOOT_HANDOFF_MAGIC | [SLOT_B] | [FALLBACK] | (Slot A reason << BOOT_HANDOFF_REASON_SHIFT)
  *   r1 = body_crc32 of the booted image (lets the firmware reject a stale or garbage r0).
  * FALLBACK is set exactly when Slot B was booted, because Slot A is always tried first.
- * Recovery is entered with r0 = r1 = 0. The masks are for the firmware reading the word.
+ * The masks are for the firmware reading the word.
  */
 #define BOOT_HANDOFF_MAGIC 0x52480000u /* "RH" in the top half */
 #define BOOT_HANDOFF_MAGIC_MASK 0xFFFF0000u
@@ -86,6 +86,16 @@ enum {
 #define BOOT_HANDOFF_FALLBACK 0x00000002u
 #define BOOT_HANDOFF_REASON_SHIFT 8u
 #define BOOT_HANDOFF_REASON_MASK 0x00000F00u
+
+/*
+ * Stage 2 enters recovery with r0 = BOOT_RECOVERY_HANDOFF_MAGIC | reason and r1 = 0.
+ * Recovery opens its UF2 drive straight away for BOOT_RECOVERY_HANDOFF_FIRMWARE_ASKED and
+ * shows its menu for any other r0, including 0 from an older Stage 2 or a RAM-run wrapper.
+ */
+#define BOOT_RECOVERY_HANDOFF_MAGIC 0x52520000u /* "RR" in the top half */
+#define BOOT_RECOVERY_HANDOFF_MENU_KEY 0x00000001u
+#define BOOT_RECOVERY_HANDOFF_FIRMWARE_ASKED 0x00000002u
+#define BOOT_RECOVERY_HANDOFF_NO_FIRMWARE 0x00000003u
 
 /* Random 32-bit UF2 family IDs (model- and kind-specific; collision-checked) */
 #define BOOT_UF2_FAMILY_8GB_FIRMWARE 0xA7BA167Bu

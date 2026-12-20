@@ -223,7 +223,7 @@ static bool overlaps_stage2(uint32_t addr, uint32_t size)
     return addr < BOOT_CORE0_RAM_END && end > BOOT_STAGE2_RAM_START;
 }
 
-static uint32_t load_recovery_copy(uint32_t copy_lba)
+static uint32_t load_recovery_copy(uint32_t copy_lba, uint32_t reason)
 {
     BootRecoveryHeader hdr;
     if (!rb_emmc_read_sectors(copy_lba, 1u, sector_buf)) {
@@ -262,12 +262,12 @@ static uint32_t load_recovery_copy(uint32_t copy_lba)
     /* Switch back to the user area before handing off to the recovery module. */
     (void)rb_emmc_select_part(RB_EMMC_PART_USER);
     uint32_t vtor = (hdr.load_addr & RB_VTOR_ALIGN_MASK) == 0u ? hdr.load_addr : 0u;
-    stage2_handoff[0] = 0u;
+    stage2_handoff[0] = BOOT_RECOVERY_HANDOFF_MAGIC | reason;
     stage2_handoff[1] = 0u;
     stage2_jump_image(hdr.entry_sp, hdr.entry_pc, vtor);
 }
 
-static void __attribute__((noreturn)) boot_recovery_or_maskrom(void)
+static void __attribute__((noreturn)) boot_recovery_or_maskrom(uint32_t reason)
 {
     if (!rb_emmc_select_part(RB_EMMC_PART_BOOT0)) {
         stage2_jump_maskrom();
@@ -275,7 +275,7 @@ static void __attribute__((noreturn)) boot_recovery_or_maskrom(void)
     const uint32_t copy_lbas[2] = {BOOT0_COPY_A_SECTOR, BOOT0_COPY_B_SECTOR};
     for (uint32_t copy = 0u; copy < 2u; copy++) {
         for (uint32_t attempt = 0u; attempt < STAGE2_LOAD_ATTEMPTS; attempt++) {
-            (void)load_recovery_copy(copy_lbas[copy]);
+            (void)load_recovery_copy(copy_lbas[copy], reason);
         }
     }
     stage2_jump_maskrom();
@@ -422,24 +422,25 @@ void stage2_main(void)
     }
 
     if (want_recovery) {
-        boot_recovery_or_maskrom();
+        boot_recovery_or_maskrom(keys == BOOT_KEYS_MENU ? BOOT_RECOVERY_HANDOFF_MENU_KEY
+                                                        : BOOT_RECOVERY_HANDOFF_FIRMWARE_ASKED);
     }
 
     /* Read dual-copy boot1 info records to locate the slots. */
     if (!rb_emmc_select_part(RB_EMMC_PART_BOOT1)) {
-        boot_recovery_or_maskrom();
+        boot_recovery_or_maskrom(BOOT_RECOVERY_HANDOFF_NO_FIRMWARE);
     }
     bool have_a = rb_emmc_read_sectors(BOOT1_INFO_A_SECTOR, 1u, &info_copy_a);
     bool have_b = rb_emmc_read_sectors(BOOT1_INFO_B_SECTOR, 1u, &info_copy_b);
     RbInfoPick pick = rb_boot_info_choose(
         have_a ? &info_copy_a : NULL, have_b ? &info_copy_b : NULL, sec_count, BOOT_MODEL_ECHO_8GB);
     if (pick == RB_INFO_NONE) {
-        boot_recovery_or_maskrom();
+        boot_recovery_or_maskrom(BOOT_RECOVERY_HANDOFF_NO_FIRMWARE);
     }
     const BootInfoRecord *info = pick == RB_INFO_COPY_A ? &info_copy_a : &info_copy_b;
 
     if (!rb_emmc_select_part(RB_EMMC_PART_USER)) {
-        boot_recovery_or_maskrom();
+        boot_recovery_or_maskrom(BOOT_RECOVERY_HANDOFF_NO_FIRMWARE);
     }
 
     uint32_t fail_a =
@@ -449,5 +450,5 @@ void stage2_main(void)
                                 (fail_a << BOOT_HANDOFF_REASON_SHIFT));
 
     /* Both slots invalid -> automatic fallback to boot0 recovery (then maskrom). */
-    boot_recovery_or_maskrom();
+    boot_recovery_or_maskrom(BOOT_RECOVERY_HANDOFF_NO_FIRMWARE);
 }

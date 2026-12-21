@@ -86,10 +86,54 @@ static void test_utf8_triangles_and_truncated_sequence(void)
     CHECK_EQ(7u, tri_lit);
 }
 
+static void test_status_line_is_replaced_and_not_logged(void)
+{
+    static RbTerm term;
+    rb_term_init(&term);
+    rb_term_line(&term, RB_TERM_NORMAL, "first");
+    rb_term_status(&term, RB_TERM_ERR, "working...");
+    CHECK_EQ(2u, term.row_count);
+    CHECK(strcmp(term.screen[1], "working...") == 0);
+    /* On the screen only: not in the log, and never the last error. */
+    CHECK_EQ(6u, term.log_len);
+    CHECK(!term.has_error);
+
+    /* Another status takes the same row, and so does the next line. */
+    rb_term_status(&term, RB_TERM_NORMAL, "still working...");
+    CHECK_EQ(2u, term.row_count);
+    CHECK(strcmp(term.screen[1], "still working...") == 0);
+    rb_term_line(&term, RB_TERM_OK, "done");
+    CHECK_EQ(2u, term.row_count);
+    CHECK(strcmp(term.screen[1], "done") == 0);
+    CHECK_EQ(RB_TERM_OK, term.levels[1]);
+    CHECK(memcmp(term.log, "first\ndone\n", 11u) == 0);
+    CHECK_EQ(11u, term.log_len);
+    rb_term_line(&term, RB_TERM_NORMAL, "next");
+    CHECK_EQ(3u, term.row_count);
+
+    /* On a full screen a status scrolls one line off; replacing it scrolls no further. */
+    rb_term_init(&term);
+    for (int i = 0; i < (int)RB_TERM_ROWS; i++) {
+        char line[16];
+        snprintf(line, sizeof(line), "row %02d", i);
+        rb_term_line(&term, RB_TERM_NORMAL, line);
+    }
+    rb_term_status(&term, RB_TERM_NORMAL, "status");
+    CHECK_EQ(RB_TERM_ROWS, term.row_count);
+    CHECK(strcmp(term.screen[0], "row 01") == 0);
+    CHECK(strcmp(term.screen[RB_TERM_ROWS - 1u], "status") == 0);
+    rb_term_line(&term, RB_TERM_NORMAL, "result");
+    CHECK_EQ(RB_TERM_ROWS, term.row_count);
+    CHECK(strcmp(term.screen[0], "row 01") == 0);
+    CHECK(strcmp(term.screen[RB_TERM_ROWS - 2u], "row 12") == 0);
+    CHECK(strcmp(term.screen[RB_TERM_ROWS - 1u], "result") == 0);
+}
+
 int main(void)
 {
     RUN_TEST(test_scrolling_clamping_and_rendering);
     RUN_TEST(test_utf8_triangles_and_truncated_sequence);
     RUN_TEST(test_each_level_renders_in_its_colour);
+    RUN_TEST(test_status_line_is_replaced_and_not_logged);
     return rb_test_failures == 0 ? 0 : 1;
 }

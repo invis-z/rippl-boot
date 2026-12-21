@@ -147,7 +147,7 @@ void rb_term_init(RbTerm *term)
     memset(term, 0, sizeof(*term));
 }
 
-void rb_term_line(RbTerm *term, RbTermLevel level, const char *text)
+static void put_line(RbTerm *term, RbTermLevel level, const char *text, bool status)
 {
     if (term == NULL || text == NULL) {
         return;
@@ -185,6 +185,10 @@ void rb_term_line(RbTerm *term, RbTermLevel level, const char *text)
     screen_line[len] = '\0';
     log_line[len] = '\0';
 
+    if (term->status_shown) {
+        term->row_count--; /* the status line gives up its row */
+    }
+    term->status_shown = status;
     if (term->row_count < RB_TERM_ROWS) {
         uint8_t row = term->row_count++;
         memcpy(term->screen[row], screen_line, len + 1u);
@@ -194,6 +198,10 @@ void rb_term_line(RbTerm *term, RbTermLevel level, const char *text)
         memmove(&term->levels[0], &term->levels[1], RB_TERM_ROWS - 1u);
         memcpy(term->screen[RB_TERM_ROWS - 1u], screen_line, len + 1u);
         term->levels[RB_TERM_ROWS - 1u] = (uint8_t)level;
+    }
+
+    if (status) {
+        return;
     }
 
     if (term->log_len + len + 1u <= RB_TERM_LOG_CAPACITY) {
@@ -206,6 +214,16 @@ void rb_term_line(RbTerm *term, RbTermLevel level, const char *text)
         term->has_error = true;
         memcpy(term->last_error, log_line, len + 1u);
     }
+}
+
+void rb_term_line(RbTerm *term, RbTermLevel level, const char *text)
+{
+    put_line(term, level, text, false);
+}
+
+void rb_term_status(RbTerm *term, RbTermLevel level, const char *text)
+{
+    put_line(term, level, text, true);
 }
 
 void rb_term_render_row(const RbTerm *term, uint32_t y, uint16_t pixels[RB_TERM_WIDTH])

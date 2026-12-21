@@ -114,6 +114,13 @@ static void ui_log(RbTermLevel level, const char *msg)
     rb_lcd_render_term(&term);
 }
 
+/* Show what is going on right now: on screen only, and the next line takes its row. */
+static void ui_status(RbTermLevel level, const char *msg)
+{
+    rb_term_status(&term, level, msg);
+    rb_lcd_render_term(&term);
+}
+
 static uint32_t str_append(char *dst, uint32_t pos, uint32_t cap, const char *src)
 {
     while (*src != '\0' && pos + 1u < cap) {
@@ -636,36 +643,84 @@ static void build_info_txt(void)
     info_txt_len = pos;
 }
 
-/* Show what the slots hold and how the last session went, then the key menu if one follows. */
-static void append_boot_prompt(bool menu)
+/* " Slot A: <build tag> (OK)", or " Slot A: BAD (<why>)". */
+static void log_side_state(RbMirrorKind kind, RbMirrorSideId side, const RbMirrorState *st)
 {
     char line[BOOT_LOG_LINE_MAX + 1u];
-    for (uint32_t i = 0u; i < RB_MIRROR_SIDES; i++) {
-        RbMirrorSideId side = (RbMirrorSideId)i;
-        const RbMirrorState *st = &fw_state[side];
-        side_line(line, sizeof(line), " ", RB_MIRROR_FIRMWARE, side, ": ");
-        uint32_t pos =
-            str_append(line, (uint32_t)strlen(line), sizeof(line), st->valid ? st->tag : "BAD (");
-        if (st->valid) {
-            (void)str_append(line, pos, sizeof(line), " (OK)");
-        } else {
-            pos = str_append(line, pos, sizeof(line), fail_name(st->fail));
-            (void)str_append(line, pos, sizeof(line), ")");
-        }
-        rb_term_line(&term, st->valid ? RB_TERM_OK : RB_TERM_WARN, line);
+    side_line(line, sizeof(line), " ", kind, side, ": ");
+    uint32_t pos =
+        str_append(line, (uint32_t)strlen(line), sizeof(line), st->valid ? st->tag : "BAD (");
+    if (st->valid) {
+        (void)str_append(line, pos, sizeof(line), " (OK)");
+    } else {
+        pos = str_append(line, pos, sizeof(line), fail_name(st->fail));
+        (void)str_append(line, pos, sizeof(line), ")");
     }
+    ui_log(st->valid ? RB_TERM_OK : RB_TERM_WARN, line);
+}
+
+/* How the last session went, if it failed. */
+static void append_boot_prompt(void)
+{
     if (prev_last_error[0] != '\0') {
         rb_term_line(&term, RB_TERM_WARN, "Previous session failed:");
         rb_term_line(&term, RB_TERM_ERR, prev_last_error);
     }
 
-    if (menu) {
-        rb_term_line(&term, RB_TERM_WARN, "Release keys, then choose:");
-        rb_term_line(&term, RB_TERM_NORMAL, "  \xE2\x97\x80     : USB UF2 Recovery");
-        rb_term_line(&term, RB_TERM_NORMAL, "  Play  : ROM maskrom");
-        rb_term_line(&term, RB_TERM_NORMAL, "  Power : Reboot");
-    }
     rb_lcd_render_term(&term);
+}
+
+static void show_menu(void)
+{
+    rb_term_line(&term, RB_TERM_WARN, "Choose:");
+    rb_term_line(&term, RB_TERM_NORMAL, "  \xE2\x97\x80     : USB UF2 Recovery");
+    rb_term_line(&term, RB_TERM_NORMAL, "  Play  : ROM maskrom");
+    rb_term_line(&term, RB_TERM_NORMAL, "  Power : Reboot");
+    rb_lcd_render_term(&term);
+}
+
+static RbMirrorKind checking_kind; /* the pair rb_mirror_repair() is checking */
+
+/*
+ * What the repair is doing with a side, as it does it.
+ * - Its check starts: say which, in its own row.
+ * - The check is done: a firmware slot's row becomes what it holds. A recovery copy's row goes
+ *   to whatever comes next, since a good copy needs no line and a bad one gets one below.
+ * - It is about to be copied over: say why, then that it is being repaired, in a row that the
+ *   result takes. The copy runs sector by sector and can take a while.
+ */
+static void on_side_check(RbMirrorSideId side, RbMirrorStep step, const RbMirrorState *st)
+{
+    char line[BOOT_LOG_LINE_MAX + 1u];
+    switch (step) {
+    case RB_MIRROR_STEP_CHECK:
+        side_line(line, sizeof(line), " ", checking_kind, side, ": verifying...");
+        ui_status(RB_TERM_NORMAL, line);
+        break;
+    case RB_MIRROR_STEP_CHECKED:
+        if (checking_kind == RB_MIRROR_FIRMWARE) {
+            log_side_state(checking_kind, side, st);
+        }
+        warn_run_fallback(checking_kind, side, st);
+        break;
+    case RB_MIRROR_STEP_COPY:
+    default: {
+        uint32_t pos = str_append(line, 0u, sizeof(line), "W: ");
+        pos = str_append(line, pos, sizeof(line), side_name(checking_kind, side));
+        if (st->valid) {
+            pos = str_append(line, pos, sizeof(line), " out of date, copying from ");
+        } else {
+            pos = str_append(line, pos, sizeof(line), " bad (");
+            pos = str_append(line, pos, sizeof(line), fail_name(st->fail));
+            pos = str_append(line, pos, sizeof(line), "), from ");
+        }
+        (void)str_append(line, pos, sizeof(line), side_name(checking_kind, other_side(side)));
+        ui_log(RB_TERM_WARN, line);
+        side_line(line, sizeof(line), " ", checking_kind, side, ": repairing...");
+        ui_status(RB_TERM_NORMAL, line);
+        break;
+    }
+    }
 }
 
 static bool repair_pair(RbMirrorKind kind, const char **status)
@@ -674,11 +729,10 @@ static bool repair_pair(RbMirrorKind kind, const char **status)
     RbMirrorIo io = mirror_io(kind);
     RbMirrorState *states = mirror_states(kind);
     RbMirrorReport rep;
-    bool ok = rb_mirror_repair(&io, kind, mirror_sides(kind), sector_buf, &rep);
+    checking_kind = kind;
+    bool ok = rb_mirror_repair(&io, kind, mirror_sides(kind), sector_buf, &rep, on_side_check);
     states[RB_MIRROR_SIDE_A] = rep.before[RB_MIRROR_SIDE_A];
     states[RB_MIRROR_SIDE_B] = rep.before[RB_MIRROR_SIDE_B];
-    warn_run_fallback(kind, RB_MIRROR_SIDE_A, &rep.before[RB_MIRROR_SIDE_A]);
-    warn_run_fallback(kind, RB_MIRROR_SIDE_B, &rep.before[RB_MIRROR_SIDE_B]);
     switch (rep.plan) {
     case RB_MIRROR_IN_SYNC:
         *status = "OK";
@@ -704,17 +758,6 @@ static bool repair_pair(RbMirrorKind kind, const char **status)
     }
     RbMirrorSideId src = rep.plan == RB_MIRROR_SYNC_B_TO_A ? RB_MIRROR_SIDE_B : RB_MIRROR_SIDE_A;
     RbMirrorSideId dst = other_side(src);
-    uint32_t pos = str_append(line, 0u, sizeof(line), "W: ");
-    pos = str_append(line, pos, sizeof(line), side_name(kind, dst));
-    if (rep.before[dst].valid) {
-        pos = str_append(line, pos, sizeof(line), " out of date, copying from ");
-    } else {
-        pos = str_append(line, pos, sizeof(line), " bad (");
-        pos = str_append(line, pos, sizeof(line), fail_name(rep.before[dst].fail));
-        pos = str_append(line, pos, sizeof(line), "), from ");
-    }
-    (void)str_append(line, pos, sizeof(line), side_name(kind, src));
-    ui_log(RB_TERM_WARN, line);
     states[dst] = rep.after;
     warn_run_fallback(kind, dst, &rep.after);
     if (ok) {
@@ -738,16 +781,17 @@ static void mark_layout_missing(void)
         memcpy(fw_state[i].tag, RB_MIRROR_TAG_INVALID, sizeof(RB_MIRROR_TAG_INVALID));
     }
     ui_log(RB_TERM_WARN, "W: boot1 metadata missing or invalid");
+    for (uint32_t i = 0u; i < RB_MIRROR_SIDES; i++) {
+        log_side_state(RB_MIRROR_FIRMWARE, (RbMirrorSideId)i, &fw_state[i]);
+    }
 }
 
 static void repair_mirrors(void)
 {
     uint32_t guard = recovery_guard_ticks;
     recovery_guard_ticks = 0u;
-    ui_log(RB_TERM_NORMAL, "Checking recovery copies...");
     bool copied = repair_pair(RB_MIRROR_RECOVERY, &rec_mirror_str);
     if (fw_layout_ok) {
-        ui_log(RB_TERM_NORMAL, "Checking firmware slots...");
         copied = repair_pair(RB_MIRROR_FIRMWARE, &fw_mirror_str) || copied;
     } else {
         mark_layout_missing();
@@ -1077,11 +1121,9 @@ void recovery_main(uint32_t handoff)
 
     (void)read_adc(); /* Discard stale initial SARADC reading. */
     build_info_txt();
-    bool update_asked =
-        handoff == (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_FIRMWARE_ASKED);
-    append_boot_prompt(!update_asked);
+    append_boot_prompt();
 
-    if (update_asked) {
+    if (handoff == (BOOT_RECOVERY_HANDOFF_MAGIC | BOOT_RECOVERY_HANDOFF_FIRMWARE_ASKED)) {
         /* The firmware asked for an update: open the UF2 drive without a menu or a key. */
         recovery_guard_ticks = 0u;
         ui_log(RB_TERM_NORMAL, "Update requested by the firmware.");
@@ -1089,8 +1131,13 @@ void recovery_main(uint32_t handoff)
         run_usb_uf2_mode();
     }
 
+    /* The menu comes up once no key is held: one still down from start-up chooses nothing. */
+    if (!all_keys_released()) {
+        ui_status(RB_TERM_WARN, "Release the keys...");
+    }
+    wait_keys_released();
+    show_menu();
     for (;;) {
-        wait_keys_released();
         RbKey key = wait_key_press();
         recovery_guard_ticks = 0u; /* Disarm USB guard once user interacts with the menu. */
         switch (key) {
@@ -1111,5 +1158,6 @@ void recovery_main(uint32_t handoff)
         default:
             break;
         }
+        wait_keys_released();
     }
 }

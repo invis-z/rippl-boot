@@ -219,11 +219,18 @@ bool rb_mirror_copy(const RbMirrorIo *io, RbMirrorKind kind, RbMirrorSide src,
 
 bool rb_mirror_repair(const RbMirrorIo *io, RbMirrorKind kind,
                       const RbMirrorSide sides[RB_MIRROR_SIDES], uint8_t *buf,
-                      RbMirrorReport *report)
+                      RbMirrorReport *report, RbMirrorSideFn on_side)
 {
     memset(report, 0, sizeof(*report));
-    rb_mirror_check(io, kind, sides[RB_MIRROR_SIDE_A], buf, &report->before[RB_MIRROR_SIDE_A]);
-    rb_mirror_check(io, kind, sides[RB_MIRROR_SIDE_B], buf, &report->before[RB_MIRROR_SIDE_B]);
+    for (uint32_t i = 0u; i < RB_MIRROR_SIDES; i++) {
+        if (on_side != NULL) {
+            on_side((RbMirrorSideId)i, RB_MIRROR_STEP_CHECK, NULL);
+        }
+        rb_mirror_check(io, kind, sides[i], buf, &report->before[i]);
+        if (on_side != NULL) {
+            on_side((RbMirrorSideId)i, RB_MIRROR_STEP_CHECKED, &report->before[i]);
+        }
+    }
     report->plan =
         rb_mirror_plan(&report->before[RB_MIRROR_SIDE_A], &report->before[RB_MIRROR_SIDE_B]);
     if (report->plan == RB_MIRROR_IN_SYNC) {
@@ -236,6 +243,9 @@ bool rb_mirror_repair(const RbMirrorIo *io, RbMirrorKind kind,
     RbMirrorSideId src =
         report->plan == RB_MIRROR_SYNC_B_TO_A ? RB_MIRROR_SIDE_B : RB_MIRROR_SIDE_A;
     RbMirrorSideId dst = src == RB_MIRROR_SIDE_A ? RB_MIRROR_SIDE_B : RB_MIRROR_SIDE_A;
+    if (on_side != NULL) {
+        on_side(dst, RB_MIRROR_STEP_COPY, &report->before[dst]);
+    }
     return rb_mirror_copy(io, kind, sides[src], &report->before[src], sides[dst], buf,
                           &report->after);
 }

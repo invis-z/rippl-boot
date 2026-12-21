@@ -34,6 +34,7 @@ typedef struct RbTerm {
     uint32_t log_len;
     char last_error[BOOT_LOG_LAST_ERROR_BYTES];
     bool has_error;
+    bool status_shown; /* the last screen row is a status line: the next line replaces it */
 } RbTerm;
 
 /* Reset terminal text buffer and plain-text session log. */
@@ -41,6 +42,10 @@ void rb_term_init(RbTerm *term);
 
 /* Append one line (clamped to 45 printable ASCII chars) to the scrolling terminal and log. */
 void rb_term_line(RbTerm *term, RbTermLevel level, const char *text);
+
+/* Show a status line: what is going on right now. It is on the screen only, not in the log, and
+ * the next line or status takes its row. */
+void rb_term_status(RbTerm *term, RbTermLevel level, const char *text);
 
 /* Render one horizontal scanline (y in 0..169) into RGB565 pixels[320]. */
 void rb_term_render_row(const RbTerm *term, uint32_t y, uint16_t pixels[RB_TERM_WIDTH]);

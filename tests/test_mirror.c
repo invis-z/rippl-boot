@@ -394,7 +394,7 @@ static void check_read_errors(RbMirrorKind kind)
             disk.bad_read_lba = sides[side].lba + 2u;
             disk.bad_reads_left = -1;
             RbMirrorReport rep;
-            CHECK(!rb_mirror_repair(&io, kind, sides, scratch, &rep));
+            CHECK(!rb_mirror_repair(&io, kind, sides, scratch, &rep, NULL));
             CHECK_EQ(RB_MIRROR_READ_ERROR, rep.plan);
             CHECK_EQ(0u, disk.writes);
             RbMirrorState sa;
@@ -413,7 +413,7 @@ static void check_repair_every_combination(RbMirrorKind kind)
         for (Content b = C_EMPTY; b < C_COUNT; b++) {
             reset_disk(a, b);
             RbMirrorReport rep;
-            bool ok = rb_mirror_repair(&io, kind, sides, scratch, &rep);
+            bool ok = rb_mirror_repair(&io, kind, sides, scratch, &rep, NULL);
             bool valid_a = content_valid(a);
             bool valid_b = content_valid(b);
             if (!valid_a && !valid_b) {
@@ -509,7 +509,7 @@ static void check_update_power_cuts(RbMirrorKind kind)
                 Content held_b = side_content(kind, RB_MIRROR_SIDE_B);
                 Content held_a = side_content(kind, RB_MIRROR_SIDE_A);
                 RbMirrorReport rep;
-                bool synced = rb_mirror_repair(&io, kind, sides, scratch, &rep);
+                bool synced = rb_mirror_repair(&io, kind, sides, scratch, &rep, NULL);
                 if (now != C_EMPTY) {
                     CHECK(synced);
                     Content want = held_b != C_EMPTY ? held_b : held_a;
@@ -533,12 +533,12 @@ static void check_repair_power_cuts(RbMirrorKind kind)
             Content want = content_valid(pairs[p][1]) ? pairs[p][1] : pairs[p][0];
             disk.writes_left = cut;
             RbMirrorReport rep;
-            (void)rb_mirror_repair(&io, kind, sides, scratch, &rep);
+            (void)rb_mirror_repair(&io, kind, sides, scratch, &rep, NULL);
             disk.dead = false;
             disk.writes_left = -1;
             check_stage2_boots_only_whole_images(kind);
             CHECK(booted(kind) != C_EMPTY);
-            CHECK(rb_mirror_repair(&io, kind, sides, scratch, &rep));
+            CHECK(rb_mirror_repair(&io, kind, sides, scratch, &rep, NULL));
             CHECK(side_is(RB_MIRROR_SIDE_A, want));
             CHECK(side_is(RB_MIRROR_SIDE_B, want));
         }
@@ -553,7 +553,7 @@ static void check_header_only_difference_is_repaired(RbMirrorKind kind)
     memcpy(disk.sec[sides[RB_MIRROR_SIDE_B].lba], img_other_sp, sizeof(img_other_sp));
     RbMirrorIo io = make_io();
     RbMirrorReport rep;
-    CHECK(rb_mirror_repair(&io, kind, sides, scratch, &rep));
+    CHECK(rb_mirror_repair(&io, kind, sides, scratch, &rep, NULL));
     CHECK_EQ(RB_MIRROR_SYNC_B_TO_A, rep.plan);
     CHECK(memcmp(disk.sec[sides[RB_MIRROR_SIDE_A].lba], img_other_sp, sizeof(img_other_sp)) == 0);
 }
@@ -595,6 +595,49 @@ static void check_copy_reports_write_and_read_failures(RbMirrorKind kind)
     CHECK_EQ(RB_MIRROR_FAIL_READ, dst.fail);
 }
 
+static uint32_t side_calls;
+static uint32_t side_trace; /* a hex digit per call: the side times four, plus the step */
+static bool side_valid[RB_MIRROR_SIDES];
+
+static void note_side(RbMirrorSideId side, RbMirrorStep step, const RbMirrorState *state)
+{
+    side_calls++;
+    side_trace = (side_trace << 4) | ((uint32_t)side << 2) | (uint32_t)step;
+    CHECK_EQ(step == RB_MIRROR_STEP_CHECK, state == NULL);
+    if (step == RB_MIRROR_STEP_CHECKED) {
+        side_valid[side] = state->valid;
+    }
+    if (step == RB_MIRROR_STEP_COPY) {
+        /* Told before anything is written: the side still holds what the check found. */
+        CHECK_EQ(side_valid[side], state->valid);
+        CHECK_EQ(0u, disk.writes);
+    }
+}
+
+/* A repair tells its caller when each side's check starts and how it ended, A then B, and then
+ * which side it is about to copy over, if any. */
+static void check_repair_reports_each_side(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    RbMirrorReport rep;
+    reset_disk(C_NEW, C_BAD);
+    side_calls = 0u;
+    side_trace = 0u;
+    CHECK(rb_mirror_repair(&io, kind, sides, scratch, &rep, note_side));
+    CHECK_EQ(5u, side_calls); /* nothing more for the copy's own verify */
+    CHECK_EQ(0x01456u, side_trace);
+    CHECK(side_valid[RB_MIRROR_SIDE_A]);
+    CHECK(!side_valid[RB_MIRROR_SIDE_B]);
+
+    /* Nothing to copy, nothing said about a copy. */
+    reset_disk(C_NEW, C_NEW);
+    side_calls = 0u;
+    side_trace = 0u;
+    CHECK(rb_mirror_repair(&io, kind, sides, scratch, &rep, note_side));
+    CHECK_EQ(4u, side_calls);
+    CHECK_EQ(0x0145u, side_trace);
+}
+
 static void run_kind(RbMirrorKind kind)
 {
     build_image(kind, "old", 0x11u, 0x03004000u, img_old);
@@ -611,6 +654,7 @@ static void run_kind(RbMirrorKind kind)
     check_header_only_difference_is_repaired(kind);
     check_copy_rejects_oversized_source(kind);
     check_copy_reports_write_and_read_failures(kind);
+    check_repair_reports_each_side(kind);
 }
 
 static void test_firmware_slots(void)

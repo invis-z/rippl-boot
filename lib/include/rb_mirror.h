@@ -109,11 +109,21 @@ RbMirrorPlan rb_mirror_plan(const RbMirrorState *a, const RbMirrorState *b);
 /* Pick the side an update writes first. Returns false, writing nothing, on a read error. */
 bool rb_mirror_first_write(const RbMirrorState *a, const RbMirrorState *b, RbMirrorSideId *first);
 
-/* Check both sides and carry out rb_mirror_plan. Returns true when both sides hold the same
- * valid image afterwards. */
+/* What rb_mirror_repair() is doing with a side when it calls on_side, for the caller to report. */
+typedef enum RbMirrorStep {
+    RB_MIRROR_STEP_CHECK = 0, /* the side's check starts; state is NULL */
+    RB_MIRROR_STEP_CHECKED,   /* the check is done; state is its result */
+    RB_MIRROR_STEP_COPY       /* it is about to be copied over; state is what it held */
+} RbMirrorStep;
+
+typedef void (*RbMirrorSideFn)(RbMirrorSideId side, RbMirrorStep step,
+                               const RbMirrorState *state);
+
+/* Check both sides, A then B, and carry out rb_mirror_plan. on_side may be NULL. Returns true
+ * when both sides hold the same valid image afterwards. */
 bool rb_mirror_repair(const RbMirrorIo *io, RbMirrorKind kind,
                       const RbMirrorSide sides[RB_MIRROR_SIDES], uint8_t *buf,
-                      RbMirrorReport *report);
+                      RbMirrorReport *report, RbMirrorSideFn on_side);
 
 /* Called by rb_mirror_complete_update() between its two steps, for the caller to report. */
 typedef void (*RbMirrorVerifiedFn)(const RbMirrorState *written_state);

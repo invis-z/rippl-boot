@@ -170,7 +170,7 @@ STAGE2_RUN_ADDR = make_fault_tests.STAGE2_RUN_ADDR
 STAGE2_STACK_TOP = make_image.CORE0_RAM_END
 
 # A synthetic, smaller slot layout keeps the emulated disk small; production uses
-# RB_ECHO_8GB_SLOT_* (Slot B at 0x13000, 0x11000 sectors each). Stage 2 reads the layout from
+# RB_ECHO_8GB_SLOT_* (Slot B at 0x11000, 0xF000 sectors each). Stage 2 reads the layout from
 # the info record, so any valid layout works.
 SLOT_A_LBA = 0x2000
 SLOT_B_LBA = 0xA000

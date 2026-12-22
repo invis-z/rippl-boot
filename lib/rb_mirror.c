@@ -261,8 +261,8 @@ bool rb_mirror_complete_update(const RbMirrorIo *io, RbMirrorKind kind,
     if (!written_state->valid) {
         return false;
     }
-    if (verified != NULL) {
-        verified(written_state);
+    if (verified != NULL && !verified(written_state)) {
+        return false;
     }
     return rb_mirror_copy(io, kind, sides[written], written_state, sides[other], buf, other_state);
 }

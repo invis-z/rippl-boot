@@ -258,10 +258,17 @@ static Content booted(RbMirrorKind kind)
 static uint32_t verified_calls;
 static bool verified_side_valid;
 
-static void note_verified(const RbMirrorState *written_state)
+static bool note_verified(const RbMirrorState *written_state)
 {
     verified_calls++;
     verified_side_valid = written_state->valid;
+    return true;
+}
+
+static bool stop_when_verified(const RbMirrorState *written_state)
+{
+    (void)note_verified(written_state);
+    return false;
 }
 
 /* Stream the new image into a side the way an update does: the old header wiped, then the
@@ -466,6 +473,21 @@ static void check_update_every_combination(RbMirrorKind kind)
     }
 }
 
+static void check_update_stops_before_the_copy(RbMirrorKind kind)
+{
+    RbMirrorIo io = make_io();
+    reset_disk(C_OLD, C_OLD);
+    stream_new(RB_MIRROR_SIDE_B);
+    RbMirrorState ws;
+    RbMirrorState os;
+    verified_calls = 0u;
+    CHECK(!rb_mirror_complete_update(&io, kind, sides, RB_MIRROR_SIDE_B, scratch, &ws, &os,
+                                     stop_when_verified));
+    CHECK_EQ(1u, verified_calls);
+    CHECK(side_is(RB_MIRROR_SIDE_A, C_OLD));
+    CHECK(side_is(RB_MIRROR_SIDE_B, C_NEW));
+}
+
 static void check_update_power_cuts(RbMirrorKind kind)
 {
     RbMirrorIo io = make_io();
@@ -649,6 +671,7 @@ static void run_kind(RbMirrorKind kind)
     check_read_errors(kind);
     check_repair_every_combination(kind);
     check_update_every_combination(kind);
+    check_update_stops_before_the_copy(kind);
     check_update_power_cuts(kind);
     check_repair_power_cuts(kind);
     check_header_only_difference_is_repaired(kind);

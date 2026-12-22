@@ -454,7 +454,7 @@ static void fail_update(const char *line)
 }
 
 /* The written side verified: say so, and that the copy to the other side starts. */
-static void on_side_verified(const RbMirrorState *written_state)
+static bool on_side_verified(const RbMirrorState *written_state)
 {
     char line[BOOT_LOG_LINE_MAX + 1u];
     warn_run_fallback(target_kind, target_side, written_state);
@@ -462,6 +462,7 @@ static void on_side_verified(const RbMirrorState *written_state)
     ui_log(RB_TERM_OK, line);
     side_line(line, sizeof(line), "Copying to ", target_kind, other_side(target_side), "...");
     ui_log(RB_TERM_NORMAL, line);
+    return true;
 }
 
 static void finish_update(void)

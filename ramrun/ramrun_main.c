@@ -32,11 +32,6 @@ enum {
     PROGRESS_SECTORS = 4096u   /* a progress line this often into a side while reading it */
 };
 
-#if !defined(RB_RAMRUN_DRYRUN) || !RB_RAMRUN_DRYRUN
-static const char FIRMWARE_PROVISIONED_LINE[] =
-    "OK: firmware written to slots A and B and verified, boot1 provisioned";
-#endif
-
 void ramrun_main(void);
 void ramrun_usb_irq(void);
 void ramrun_jump_maskrom(void) __attribute__((noreturn));
@@ -72,7 +67,8 @@ static BootInfoRecord boot_info;
 static bool info_read_error = false; /* no valid info copy, and a boot1 read failed */
 
 static uint32_t stream_max_bytes = 0u;
-static bool stream_fresh_provision = false;
+static BootInfoRecord new_info;        /* the layout of the firmware being streamed */
+static bool stream_new_layout = false; /* new_info is not in boot1 yet */
 static uint8_t sector_buf[BOOT_SECTOR_SIZE] __attribute__((aligned(4)));
 
 #if defined(RB_RAMRUN_DRYRUN) && RB_RAMRUN_DRYRUN
@@ -364,17 +360,43 @@ static bool choose_first_write(RbMirrorKind kind)
     if (!rb_mirror_first_write(&state_a, &state_b, &target_side)) {
         return false;
     }
+    /* A new Slot B lies over the old one, which may be the only one that starts. */
+    if (kind == RB_MIRROR_FIRMWARE && stream_new_layout && !state_a.valid) {
+        target_side = RB_MIRROR_SIDE_A;
+    }
     warn_retried_read();
     return true;
 }
 
-/* The written side verified: the copy to the other side starts. */
-static void on_side_verified(const RbMirrorState *written_state)
+static bool write_info_copy(uint32_t lba)
+{
+    return rb_emmc_select_part(RB_EMMC_PART_BOOT1) &&
+           rb_emmc_write_sectors(RB_EMMC_PART_BOOT1, lba, 1u, &new_info) &&
+           read_info_copy(lba, &info_copy_a) &&
+           memcmp(&info_copy_a, &new_info, sizeof(new_info)) == 0;
+}
+
+/*
+ * The written side verified: the copy to the other side starts. A new layout goes into boot1
+ * between the two, so that whenever the power fails, boot1 points at a side that starts.
+ */
+static bool on_side_verified(const RbMirrorState *written_state)
 {
     (void)written_state;
     warn_retried_read();
+    if (active_family == BOOT_UF2_FAMILY_8GB_FIRMWARE && stream_new_layout) {
+        if (!write_info_copy(BOOT1_INFO_A_SECTOR) || !write_info_copy(BOOT1_INFO_B_SECTOR)) {
+            log_line("E: boot1 write or verify failed");
+            load_boot_info();
+            return false;
+        }
+        boot_info = new_info;
+        info_pick = RB_INFO_COPY_A;
+        log_line("Slot layout written to boot1");
+    }
     log_line(target_side == RB_MIRROR_SIDE_A ? "Copying to side B and verifying..."
                                              : "Copying to side A and verifying...");
+    return true;
 }
 
 static bool verify_and_mirror(RbMirrorKind kind)
@@ -395,23 +417,6 @@ static bool verify_and_mirror(RbMirrorKind kind)
         warn_retried_read();
     }
     return ok;
-}
-
-static bool verify_mirror_and_provision_firmware(void)
-{
-    if (!verify_and_mirror(RB_MIRROR_FIRMWARE)) {
-        return false;
-    }
-    if (!stream_fresh_provision) {
-        return true;
-    }
-    if (!rb_emmc_select_part(RB_EMMC_PART_BOOT1) ||
-        !rb_emmc_write_sectors(RB_EMMC_PART_BOOT1, BOOT1_INFO_A_SECTOR, 1u, &boot_info) ||
-        !rb_emmc_write_sectors(RB_EMMC_PART_BOOT1, BOOT1_INFO_B_SECTOR, 1u, &boot_info)) {
-        return false;
-    }
-    info_pick = RB_INFO_COPY_A;
-    return true;
 }
 #endif
 
@@ -477,56 +482,32 @@ static void finish_stream(void)
     log_line("END");
 }
 
-static bool is_volume_boot_sector(const uint8_t sec[BOOT_SECTOR_SIZE])
+static void log_region(const char *name, const BootRegion *region)
 {
-    if (sec[510] != 0x55u || sec[511] != 0xAAu) {
-        return false;
-    }
-    if (sec[0] == 0xEBu || sec[0] == 0xE9u) {
-        if (memcmp(sec + 3u, "EXFAT   ", 8u) == 0) {
-            return true;
-        }
-        uint8_t spc = sec[13];
-        if (sec[11] == 0x00u && sec[12] == 0x02u && spc != 0u && (spc & (spc - 1u)) == 0u &&
-            (sec[16] == 1u || sec[16] == 2u)) {
-            return true;
-        }
-    }
-    bool have_part = false;
-    for (uint32_t i = 0u; i < 4u; i++) {
-        const uint8_t *e = sec + 446u + i * 16u;
-        if (e[0] != 0x00u && e[0] != 0x80u) {
-            return false;
-        }
-        uint32_t sectors = (uint32_t)e[12] | ((uint32_t)e[13] << 8) | ((uint32_t)e[14] << 16) |
-                           ((uint32_t)e[15] << 24);
-        if (e[4] != 0u && sectors != 0u) {
-            have_part = true;
-        }
-    }
-    return have_part;
+    char line[64];
+    uint32_t pos = append_str(line, 0u, sizeof(line), name);
+    pos = append_u32(line, pos, sizeof(line), region->start_lba, true);
+    pos = append_str(line, pos, sizeof(line), ", ");
+    pos = append_u32(line, pos, sizeof(line), region->sector_count, true);
+    (void)append_str(line, pos, sizeof(line), " sectors");
+    log_line(line);
 }
 
-static uint32_t detect_volume_start_lba(void)
+/* Plan the layout a firmware update installs, and say so when it is not the one in boot1. */
+static bool plan_layout(void)
 {
-    enum {
-        VOL_SCAN_MAX_LBA = 0x00102000u, /* Scan 72 MiB .. 516 MiB in 512 KiB erase-group steps */
-        VOL_SCAN_STEP = BOOT_ERASE_GROUP_SECTORS
-    };
-    if (!rb_emmc_select_part(RB_EMMC_PART_USER)) {
-        return RB_ECHO_8GB_DEFAULT_VOL_LBA;
+    bool have = info_pick != RB_INFO_NONE;
+    if (!rb_layout_build_8gb(device_sec_count, have ? boot_info.sequence + 1u : 1u, &new_info)) {
+        return false;
     }
-    uint32_t limit = device_sec_count;
-    if (limit > VOL_SCAN_MAX_LBA) {
-        limit = VOL_SCAN_MAX_LBA;
+    stream_new_layout = !have || !rb_layout_same(&boot_info, &new_info);
+    if (stream_new_layout) {
+        log_line("New layout:");
+        log_region("  Slot A at ", &new_info.regions[0]);
+        log_region("  Slot B at ", &new_info.regions[1]);
+        log_region("  Volume at ", &new_info.regions[2]);
     }
-    for (uint32_t lba = RB_ECHO_8GB_DEFAULT_VOL_LBA;
-         lba + BOOT_ERASE_GROUP_SECTORS <= device_sec_count && lba < limit; lba += VOL_SCAN_STEP) {
-        if (rb_emmc_read_sectors(lba, 1u, sector_buf) && is_volume_boot_sector(sector_buf)) {
-            return lba;
-        }
-    }
-    return RB_ECHO_8GB_DEFAULT_VOL_LBA;
+    return true;
 }
 
 static void handle_uf2_block(const uint8_t raw[RB_UF2_BLOCK_BYTES])
@@ -602,39 +583,19 @@ static void handle_uf2_block(const uint8_t raw[RB_UF2_BLOCK_BYTES])
                 need_block0 = true;
                 return;
             }
-            stream_fresh_provision = (info_pick == RB_INFO_NONE);
-            BootInfoRecord candidate_info = boot_info;
-            if (stream_fresh_provision) {
-                uint32_t vol_lba = detect_volume_start_lba();
-                if (!rb_layout_build_8gb(device_sec_count, vol_lba, &candidate_info)) {
-                    log_line("E: unsupported eMMC capacity for 8GB layout");
-                    need_block0 = true;
-                    return;
-                }
-            }
-            const BootRegion *slot_a =
-                rb_boot_info_find_region(&candidate_info, BOOT_REGION_SLOT_A);
-            const BootRegion *slot_b =
-                rb_boot_info_find_region(&candidate_info, BOOT_REGION_SLOT_B);
-            if (slot_a == NULL || slot_b == NULL) {
-                log_line("E: firmware slot missing");
+            if (!plan_layout()) {
+                log_line("E: the 8GB layout does not fit this eMMC");
                 need_block0 = true;
                 return;
             }
-            if (stream_fresh_provision) {
-                boot_info = candidate_info;
-            }
-            uint64_t a_bytes = (uint64_t)slot_a->sector_count * BOOT_SECTOR_SIZE;
-            uint64_t b_bytes = (uint64_t)slot_b->sector_count * BOOT_SECTOR_SIZE;
-            uint64_t slot_bytes = a_bytes < b_bytes ? a_bytes : b_bytes;
-            stream_max_bytes = slot_bytes > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)slot_bytes;
+            stream_max_bytes = RB_ECHO_8GB_SLOT_SECTORS * BOOT_SECTOR_SIZE;
 #if defined(RB_RAMRUN_DRYRUN) && RB_RAMRUN_DRYRUN
             dry_stream_reset();
 #else
             stream_sides[RB_MIRROR_SIDE_A] =
-                (RbMirrorSide){.lba = slot_a->start_lba, .max_bytes = stream_max_bytes};
+                (RbMirrorSide){.lba = RB_ECHO_8GB_SLOT_A_LBA, .max_bytes = stream_max_bytes};
             stream_sides[RB_MIRROR_SIDE_B] =
-                (RbMirrorSide){.lba = slot_b->start_lba, .max_bytes = stream_max_bytes};
+                (RbMirrorSide){.lba = RB_ECHO_8GB_SLOT_B_LBA, .max_bytes = stream_max_bytes};
             log_line("Checking slots A and B...");
             if (!choose_first_write(RB_MIRROR_FIRMWARE)) {
                 log_line("E: eMMC read error, not writing");
@@ -645,8 +606,7 @@ static void handle_uf2_block(const uint8_t raw[RB_UF2_BLOCK_BYTES])
 #endif
             rb_uf2_session_init(&uf2_session, probe.family_id, stream_max_bytes);
             active_family = probe.family_id;
-            log_line(stream_fresh_provision ? "Receiving initial firmware UF2..."
-                                            : "Receiving firmware UF2...");
+            log_line("Receiving firmware UF2...");
         } else {
             log_line("E: unsupported UF2 family ID");
             need_block0 = true;
@@ -749,10 +709,8 @@ static void handle_uf2_block(const uint8_t raw[RB_UF2_BLOCK_BYTES])
                     log_line("E: recovery verify or copy failed");
                 }
             } else {
-                if (verify_mirror_and_provision_firmware()) {
-                    log_line(stream_fresh_provision
-                                 ? FIRMWARE_PROVISIONED_LINE
-                                 : "OK: firmware written to slots A and B and verified");
+                if (verify_and_mirror(RB_MIRROR_FIRMWARE)) {
+                    log_line("OK: firmware written to slots A and B and verified");
                 } else {
                     log_line("E: firmware verify, copy or boot1 update failed");
                 }

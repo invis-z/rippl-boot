@@ -125,8 +125,8 @@ bool rb_mirror_repair(const RbMirrorIo *io, RbMirrorKind kind,
                       const RbMirrorSide sides[RB_MIRROR_SIDES], uint8_t *buf,
                       RbMirrorReport *report, RbMirrorSideFn on_side);
 
-/* Called by rb_mirror_complete_update() between its two steps, for the caller to report. */
-typedef void (*RbMirrorVerifiedFn)(const RbMirrorState *written_state);
+/* Called by rb_mirror_complete_update() between its two steps. Return false to stop there. */
+typedef bool (*RbMirrorVerifiedFn)(const RbMirrorState *written_state);
 
 /* After an update streamed into side `written`: verify it, then copy it over the other side and
  * verify that. `verified` (may be NULL) is called once the written side has verified, before the

@@ -24,18 +24,17 @@ enum {
     BOOT_IDB_COPY_SECTORS = 53u, /* stock copy size; each rippl copy is zero-padded to this */
     BOOT_IDB_RESERVED_END_SECTOR = 0x2000u,
 
-    /* eMMC boot0 layout: recovery Copy A and Copy B, 512 KiB each (erase-group aligned) */
+    /* eMMC boot0 layout (boot1 is the firmware's): recovery Copy A and Copy B, 512 KiB each, the
+     * info record copies A and B (one sector used of each 512 KiB area), then the 1 MiB session
+     * log. All erase-group aligned. */
     BOOT0_COPY_A_SECTOR = 0x0000u,
     BOOT0_COPY_B_SECTOR = 0x0400u,
     BOOT0_COPY_SECTORS = 0x0400u,
     BOOT0_COPY_BYTES = BOOT0_COPY_SECTORS * BOOT_SECTOR_SIZE,
-
-    /* eMMC boot1 layout: info record copies A and B (one sector used of each 512 KiB area),
-     * then the 1 MiB session log */
-    BOOT1_INFO_A_SECTOR = 0x0000u,
-    BOOT1_INFO_B_SECTOR = 0x0400u,
-    BOOT1_LOG_SECTOR = 0x0800u,
-    BOOT1_LOG_SECTORS = 0x0800u,
+    BOOT0_INFO_A_SECTOR = 0x0800u,
+    BOOT0_INFO_B_SECTOR = 0x0C00u,
+    BOOT0_LOG_SECTOR = 0x1000u,
+    BOOT0_LOG_SECTORS = 0x0800u,
 
     /* Hardware SRAM boundaries for image load validation (RKNanoD Core 0) */
     BOOT_CORE0_RAM_START = 0x03000000u,

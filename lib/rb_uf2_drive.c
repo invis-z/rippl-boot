@@ -292,7 +292,7 @@ void rb_uf2_drive_write_sector(RbUf2Drive *drive, uint32_t lba,
         if (limit == 0u) {
             report_error(drive, target == RB_DRIVE_TARGET_RECOVERY
                                     ? "E: boot0 partition unavailable"
-                                    : "E: boot1 metadata missing");
+                                    : "E: boot0 metadata missing");
             return;
         }
         rb_uf2_session_init(&drive->uf2, probe.family_id, limit);

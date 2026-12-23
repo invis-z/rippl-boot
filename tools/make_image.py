@@ -15,8 +15,8 @@ MAX_SEGMENTS = 4
 BUILD_TAG_BYTES = 16
 
 # Little-endian 4-byte ASCII magics (the bytes on disk spell the name).
-INFO_MAGIC = 0x4E494252      # "RBIN": boot1 info record
-LOG_MAGIC = 0x474C4252       # "RBLG": boot1 recovery session log
+INFO_MAGIC = 0x4E494252      # "RBIN": boot0 info record
+LOG_MAGIC = 0x474C4252       # "RBLG": boot0 recovery session log
 IMAGE_MAGIC = 0x57464252     # "RBFW": firmware image
 RECOVERY_MAGIC = 0x43524252  # "RBRC": recovery module
 
@@ -33,13 +33,13 @@ ROM_LOAD_ADDR = 0x03000000  # where the boot ROM loads Stage 1/2 and maskrom dow
 DEFAULT_ENTRY_SP = 0x03004000
 MASKROM_MAX_CODE_BYTES = 65533  # ROM maskrom download limit (65,535 bytes with the CRC-16)
 
-# eMMC boot0: recovery Copy A and Copy B, 512 KiB each. eMMC boot1: info record copies A and B.
+# eMMC boot0: recovery Copy A and Copy B, 512 KiB each, then info record copies A and B.
 BOOT0_COPY_A_SECTOR = 0x0000
 BOOT0_COPY_B_SECTOR = 0x0400
 BOOT0_COPY_SECTORS = 0x0400
 BOOT0_COPY_BYTES = BOOT0_COPY_SECTORS * SECTOR_SIZE  # largest recovery image (header included)
-BOOT1_INFO_A_SECTOR = 0x0000
-BOOT1_INFO_B_SECTOR = 0x0400
+BOOT0_INFO_A_SECTOR = 0x0800
+BOOT0_INFO_B_SECTOR = 0x0C00
 
 # BootImageHeader field offsets.
 IMAGE_BODY_CRC_OFFSET = 44

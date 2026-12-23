@@ -334,9 +334,9 @@ static void __attribute__((noreturn)) recovery_reboot(void)
     rb_wdt_reboot();
 }
 
-static void flush_boot1_log(uint16_t status)
+static void flush_session_log(uint16_t status)
 {
-    if (!rb_emmc_select_part(RB_EMMC_PART_BOOT1)) {
+    if (!rb_emmc_select_part(RB_EMMC_PART_BOOT0)) {
         return;
     }
     if (!session_log_started) {
@@ -353,11 +353,11 @@ static void flush_boot1_log(uint16_t status)
             chunk = BOOT_SECTOR_SIZE;
         }
         memcpy(sector_buf, term.log + off, chunk);
-        (void)rb_emmc_write_sectors(RB_EMMC_PART_BOOT1, BOOT1_LOG_SECTOR + 1u + s, 1u, sector_buf);
+        (void)rb_emmc_write_sectors(RB_EMMC_PART_BOOT0, BOOT0_LOG_SECTOR + 1u + s, 1u, sector_buf);
     }
     rb_boot_log_finish(&log_hdr, status, (const uint8_t *)term.log, term.log_len,
                        term.has_error ? term.last_error : NULL);
-    (void)rb_emmc_write_sectors(RB_EMMC_PART_BOOT1, BOOT1_LOG_SECTOR, 1u, &log_hdr);
+    (void)rb_emmc_write_sectors(RB_EMMC_PART_BOOT0, BOOT0_LOG_SECTOR, 1u, &log_hdr);
 }
 
 static void record_session_error(const char *msg)
@@ -365,7 +365,7 @@ static void record_session_error(const char *msg)
     session_error_logged = true;
     ui_log(RB_TERM_ERR, msg);
     ui_log(RB_TERM_WARN, "Power: reboot, Play: ROM maskrom");
-    flush_boot1_log(BOOT_LOG_STATUS_FAILED);
+    flush_session_log(BOOT_LOG_STATUS_FAILED);
 }
 
 static void on_session_start(void *ctx, RbDriveTarget target, uint32_t total_blocks)
@@ -374,11 +374,11 @@ static void on_session_start(void *ctx, RbDriveTarget target, uint32_t total_blo
     (void)total_blocks;
     session_error_logged = false;
 
-    /* Mark session RUNNING in boot1 as soon as the first valid UF2 block arrives. */
+    /* Mark session RUNNING in boot0 as soon as the first valid UF2 block arrives. */
     rb_boot_log_start(&log_hdr, current_session_id);
     session_log_started = true;
-    if (rb_emmc_select_part(RB_EMMC_PART_BOOT1)) {
-        (void)rb_emmc_write_sectors(RB_EMMC_PART_BOOT1, BOOT1_LOG_SECTOR, 1u, &log_hdr);
+    if (rb_emmc_select_part(RB_EMMC_PART_BOOT0)) {
+        (void)rb_emmc_write_sectors(RB_EMMC_PART_BOOT0, BOOT0_LOG_SECTOR, 1u, &log_hdr);
     }
 
     target_kind = target == RB_DRIVE_TARGET_RECOVERY ? RB_MIRROR_RECOVERY : RB_MIRROR_FIRMWARE;
@@ -390,7 +390,7 @@ static void on_session_start(void *ctx, RbDriveTarget target, uint32_t total_blo
                                                              : "Receiving firmware UF2...");
     RbMirrorState *states = mirror_states(target_kind);
     if (target_kind == RB_MIRROR_FIRMWARE && !fw_layout_ok) {
-        record_session_error("E: boot1 metadata missing, not writing");
+        record_session_error("E: boot0 metadata missing, not writing");
     } else if (!rb_mirror_first_write(&states[RB_MIRROR_SIDE_A], &states[RB_MIRROR_SIDE_B],
                                       &target_side)) {
         record_session_error("E: eMMC read error, not writing");
@@ -494,7 +494,7 @@ static void finish_update(void)
     }
     ui_log(RB_TERM_OK, target_kind == RB_MIRROR_RECOVERY ? "Recovery updated, rebooting"
                                                          : "Firmware updated, rebooting");
-    flush_boot1_log(BOOT_LOG_STATUS_OK);
+    flush_session_log(BOOT_LOG_STATUS_OK);
     reboot_requested = true;
     reboot_at_ms = recovery_ms_ticks + REBOOT_AFTER_UPDATE_MS;
 }
@@ -781,7 +781,7 @@ static void mark_layout_missing(void)
         fw_state[i].fail = RB_MIRROR_FAIL_MISSING;
         memcpy(fw_state[i].tag, RB_MIRROR_TAG_INVALID, sizeof(RB_MIRROR_TAG_INVALID));
     }
-    ui_log(RB_TERM_WARN, "W: boot1 metadata missing or invalid");
+    ui_log(RB_TERM_WARN, "W: boot0 metadata missing or invalid");
     for (uint32_t i = 0u; i < RB_MIRROR_SIDES; i++) {
         log_side_state(RB_MIRROR_FIRMWARE, (RbMirrorSideId)i, &fw_state[i]);
     }
@@ -798,7 +798,7 @@ static void repair_mirrors(void)
         mark_layout_missing();
     }
     if (copied) {
-        flush_boot1_log(term.has_error ? BOOT_LOG_STATUS_FAILED : BOOT_LOG_STATUS_OK);
+        flush_session_log(term.has_error ? BOOT_LOG_STATUS_FAILED : BOOT_LOG_STATUS_OK);
         current_session_id++;
         session_log_started = false;
     }
@@ -954,7 +954,7 @@ static void load_previous_log(void)
     prev_failed_len = 0u;
     last_session_str = "NONE";
     prev_last_error[0] = '\0';
-    if (!rb_emmc_read_sectors(BOOT1_LOG_SECTOR, 1u, &log_hdr)) {
+    if (!rb_emmc_read_sectors(BOOT0_LOG_SECTOR, 1u, &log_hdr)) {
         last_session_str = "UNREADABLE";
         return;
     }
@@ -986,7 +986,7 @@ static void load_previous_log(void)
     uint32_t secs = (want + BOOT_SECTOR_SIZE - 1u) / BOOT_SECTOR_SIZE;
     bool read_failed = false;
     for (uint32_t s = 0u; s < secs; s++) {
-        if (!rb_emmc_read_sectors(BOOT1_LOG_SECTOR + 1u + s, 1u, sector_buf)) {
+        if (!rb_emmc_read_sectors(BOOT0_LOG_SECTOR + 1u + s, 1u, sector_buf)) {
             read_failed = true;
             break;
         }
@@ -1097,9 +1097,9 @@ void recovery_main(uint32_t handoff)
         recovery_jump_maskrom();
     }
 
-    if (rb_emmc_select_part(RB_EMMC_PART_BOOT1)) {
-        bool have_a = rb_emmc_read_sectors(BOOT1_INFO_A_SECTOR, 1u, &info_copy_a);
-        bool have_b = rb_emmc_read_sectors(BOOT1_INFO_B_SECTOR, 1u, &info_copy_b);
+    if (rb_emmc_select_part(RB_EMMC_PART_BOOT0)) {
+        bool have_a = rb_emmc_read_sectors(BOOT0_INFO_A_SECTOR, 1u, &info_copy_a);
+        bool have_b = rb_emmc_read_sectors(BOOT0_INFO_B_SECTOR, 1u, &info_copy_b);
         info_pick = rb_boot_info_choose(have_a ? &info_copy_a : NULL, have_b ? &info_copy_b : NULL,
                                         device_sec_count, BOOT_MODEL_ECHO_8GB);
         if (info_pick == RB_INFO_COPY_A) {

@@ -426,12 +426,12 @@ void stage2_main(void)
                                                         : BOOT_RECOVERY_HANDOFF_FIRMWARE_ASKED);
     }
 
-    /* Read dual-copy boot1 info records to locate the slots. */
-    if (!rb_emmc_select_part(RB_EMMC_PART_BOOT1)) {
+    /* Read dual-copy boot0 info records to locate the slots. */
+    if (!rb_emmc_select_part(RB_EMMC_PART_BOOT0)) {
         boot_recovery_or_maskrom(BOOT_RECOVERY_HANDOFF_NO_FIRMWARE);
     }
-    bool have_a = rb_emmc_read_sectors(BOOT1_INFO_A_SECTOR, 1u, &info_copy_a);
-    bool have_b = rb_emmc_read_sectors(BOOT1_INFO_B_SECTOR, 1u, &info_copy_b);
+    bool have_a = rb_emmc_read_sectors(BOOT0_INFO_A_SECTOR, 1u, &info_copy_a);
+    bool have_b = rb_emmc_read_sectors(BOOT0_INFO_B_SECTOR, 1u, &info_copy_b);
     RbInfoPick pick = rb_boot_info_choose(
         have_a ? &info_copy_a : NULL, have_b ? &info_copy_b : NULL, sec_count, BOOT_MODEL_ECHO_8GB);
     if (pick == RB_INFO_NONE) {

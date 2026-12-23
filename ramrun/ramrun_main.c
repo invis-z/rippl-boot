@@ -29,6 +29,8 @@ enum {
     VENDOR_REQ_REBOOT = 0xFEu,
     READ_BOOTAREA_MAX_SECTORS = RB_BOOTAREA_SECTORS,
     LOG_WAIT_POLLS = 2000000u, /* tud_task() calls to wait for room before dropping a line */
+    OLD_INFO_A_SECTOR = 0x0000u, /* where boot1 had the info record copies */
+    OLD_INFO_B_SECTOR = 0x0400u,
     PROGRESS_SECTORS = 4096u   /* a progress line this often into a side while reading it */
 };
 
@@ -64,11 +66,13 @@ static BootInfoRecord info_copy_a __attribute__((aligned(4)));
 static BootInfoRecord info_copy_b __attribute__((aligned(4)));
 static RbInfoPick info_pick = RB_INFO_NONE;
 static BootInfoRecord boot_info;
-static bool info_read_error = false; /* no valid info copy, and a boot1 read failed */
+static BootInfoRecord old_info; /* the record boot1 still has, see load_boot_info() */
+static bool have_old_info = false;
+static bool info_read_error = false; /* no valid info copy, and a boot0 read failed */
 
 static uint32_t stream_max_bytes = 0u;
 static BootInfoRecord new_info;        /* the layout of the firmware being streamed */
-static bool stream_new_layout = false; /* new_info is not in boot1 yet */
+static bool stream_new_layout = false; /* new_info is not on the card yet */
 static uint8_t sector_buf[BOOT_SECTOR_SIZE] __attribute__((aligned(4)));
 
 #if defined(RB_RAMRUN_DRYRUN) && RB_RAMRUN_DRYRUN
@@ -95,10 +99,10 @@ static bool read_failed = false;    /* a mirror read failed since the flag was l
 static uint32_t read_failed_lba = 0u;
 #endif
 
-static bool read_info_copy(uint32_t lba, BootInfoRecord *rec)
+static bool read_info_copy(RbEmmcPart part, uint32_t lba, BootInfoRecord *rec)
 {
     for (uint32_t attempt = 0u; attempt < RB_MIRROR_CHECK_ATTEMPTS; attempt++) {
-        if (rb_emmc_select_part(RB_EMMC_PART_BOOT1) && rb_emmc_read_sectors(lba, 1u, rec)) {
+        if (rb_emmc_select_part(part) && rb_emmc_read_sectors(lba, 1u, rec)) {
             return true;
         }
     }
@@ -106,13 +110,17 @@ static bool read_info_copy(uint32_t lba, BootInfoRecord *rec)
 }
 
 /*
- * Pick the valid boot1 info copy. A failed read only counts when no copy is valid:
+ * Pick the valid boot0 info copy. A failed read only counts when no copy is valid:
  * then the layout is unknown, so firmware writes are refused, not provisioned afresh.
+ *
+ * Players set up before the record moved to boot0 have theirs in boot1, and their old Stage 2
+ * reads it there until the new ID block is on. As long as a valid one is there, it is kept up
+ * to date too. Once the firmware has used boot1 for itself, there is none.
  */
 static void load_boot_info(void)
 {
-    bool have_a = read_info_copy(BOOT1_INFO_A_SECTOR, &info_copy_a);
-    bool have_b = read_info_copy(BOOT1_INFO_B_SECTOR, &info_copy_b);
+    bool have_a = read_info_copy(RB_EMMC_PART_BOOT0, BOOT0_INFO_A_SECTOR, &info_copy_a);
+    bool have_b = read_info_copy(RB_EMMC_PART_BOOT0, BOOT0_INFO_B_SECTOR, &info_copy_b);
     info_pick = rb_boot_info_choose(have_a ? &info_copy_a : NULL, have_b ? &info_copy_b : NULL,
                                     device_sec_count, BOOT_MODEL_ECHO_8GB);
     if (info_pick == RB_INFO_COPY_A) {
@@ -121,6 +129,15 @@ static void load_boot_info(void)
         boot_info = info_copy_b;
     }
     info_read_error = info_pick == RB_INFO_NONE && (!have_a || !have_b);
+
+    have_a = read_info_copy(RB_EMMC_PART_BOOT1, OLD_INFO_A_SECTOR, &info_copy_a);
+    have_b = read_info_copy(RB_EMMC_PART_BOOT1, OLD_INFO_B_SECTOR, &info_copy_b);
+    RbInfoPick old = rb_boot_info_choose(have_a ? &info_copy_a : NULL, have_b ? &info_copy_b : NULL,
+                                         device_sec_count, BOOT_MODEL_ECHO_8GB);
+    have_old_info = old != RB_INFO_NONE;
+    if (have_old_info) {
+        old_info = old == RB_INFO_COPY_A ? info_copy_a : info_copy_b;
+    }
 }
 
 void ramrun_usb_irq(void)
@@ -368,31 +385,39 @@ static bool choose_first_write(RbMirrorKind kind)
     return true;
 }
 
-static bool write_info_copy(uint32_t lba)
+static bool write_info_copy(RbEmmcPart part, uint32_t lba)
 {
-    return rb_emmc_select_part(RB_EMMC_PART_BOOT1) &&
-           rb_emmc_write_sectors(RB_EMMC_PART_BOOT1, lba, 1u, &new_info) &&
-           read_info_copy(lba, &info_copy_a) &&
+    return rb_emmc_select_part(part) && rb_emmc_write_sectors(part, lba, 1u, &new_info) &&
+           read_info_copy(part, lba, &info_copy_a) &&
            memcmp(&info_copy_a, &new_info, sizeof(new_info)) == 0;
 }
 
+static bool write_info(void)
+{
+    if (!write_info_copy(RB_EMMC_PART_BOOT0, BOOT0_INFO_A_SECTOR) ||
+        !write_info_copy(RB_EMMC_PART_BOOT0, BOOT0_INFO_B_SECTOR)) {
+        return false;
+    }
+    return !have_old_info || (write_info_copy(RB_EMMC_PART_BOOT1, OLD_INFO_A_SECTOR) &&
+                              write_info_copy(RB_EMMC_PART_BOOT1, OLD_INFO_B_SECTOR));
+}
+
 /*
- * The written side verified: the copy to the other side starts. A new layout goes into boot1
- * between the two, so that whenever the power fails, boot1 points at a side that starts.
+ * The written side verified: the copy to the other side starts. A new layout is written
+ * between the two, so that whenever the power fails, the record points at a side that starts.
  */
 static bool on_side_verified(const RbMirrorState *written_state)
 {
     (void)written_state;
     warn_retried_read();
     if (active_family == BOOT_UF2_FAMILY_8GB_FIRMWARE && stream_new_layout) {
-        if (!write_info_copy(BOOT1_INFO_A_SECTOR) || !write_info_copy(BOOT1_INFO_B_SECTOR)) {
-            log_line("E: boot1 write or verify failed");
-            load_boot_info();
+        bool written = write_info();
+        load_boot_info();
+        if (!written) {
+            log_line("E: info record write or verify failed");
             return false;
         }
-        boot_info = new_info;
-        info_pick = RB_INFO_COPY_A;
-        log_line("Slot layout written to boot1");
+        log_line("Slot layout written");
     }
     log_line(target_side == RB_MIRROR_SIDE_A ? "Copying to side B and verifying..."
                                              : "Copying to side A and verifying...");
@@ -493,14 +518,18 @@ static void log_region(const char *name, const BootRegion *region)
     log_line(line);
 }
 
-/* Plan the layout a firmware update installs, and say so when it is not the one in boot1. */
+/* Plan the layout a firmware update installs, and say so when it is not on the card yet. */
 static bool plan_layout(void)
 {
-    bool have = info_pick != RB_INFO_NONE;
-    if (!rb_layout_build_8gb(device_sec_count, have ? boot_info.sequence + 1u : 1u, &new_info)) {
+    uint32_t sequence = info_pick != RB_INFO_NONE ? boot_info.sequence : 0u;
+    if (have_old_info && (int32_t)(old_info.sequence - sequence) > 0) {
+        sequence = old_info.sequence;
+    }
+    if (!rb_layout_build_8gb(device_sec_count, sequence + 1u, &new_info)) {
         return false;
     }
-    stream_new_layout = !have || !rb_layout_same(&boot_info, &new_info);
+    stream_new_layout = info_pick == RB_INFO_NONE || !rb_layout_same(&boot_info, &new_info) ||
+                        (have_old_info && !rb_layout_same(&old_info, &new_info));
     if (stream_new_layout) {
         log_line("New layout:");
         log_region("  Slot A at ", &new_info.regions[0]);
@@ -569,8 +598,8 @@ static void handle_uf2_block(const uint8_t raw[RB_UF2_BLOCK_BYTES])
             active_family = probe.family_id;
             log_line("Receiving recovery UF2...");
         } else if (probe.family_id == BOOT_UF2_FAMILY_8GB_FIRMWARE) {
-            if (rb_emmc_boot_sectors() < BOOT1_LOG_SECTOR + BOOT1_LOG_SECTORS) {
-                log_line("E: eMMC boot1 partition too small");
+            if (rb_emmc_boot_sectors() < BOOT0_LOG_SECTOR + BOOT0_LOG_SECTORS) {
+                log_line("E: eMMC boot0 partition too small");
                 need_block0 = true;
                 return;
             }
@@ -712,7 +741,7 @@ static void handle_uf2_block(const uint8_t raw[RB_UF2_BLOCK_BYTES])
                 if (verify_and_mirror(RB_MIRROR_FIRMWARE)) {
                     log_line("OK: firmware written to slots A and B and verified");
                 } else {
-                    log_line("E: firmware verify, copy or boot1 update failed");
+                    log_line("E: firmware verify, copy or info record failed");
                 }
             }
             active_family = 0u;

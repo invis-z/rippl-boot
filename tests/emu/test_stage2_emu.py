@@ -31,8 +31,8 @@ import make_image
 from make_image import (
     BOOT0_COPY_A_SECTOR,
     BOOT0_COPY_B_SECTOR,
-    BOOT1_INFO_A_SECTOR,
-    BOOT1_INFO_B_SECTOR,
+    BOOT0_INFO_A_SECTOR,
+    BOOT0_INFO_B_SECTOR,
     DEFAULT_ENTRY_SP,
     IMAGE_BODY_CRC_OFFSET,
     MASKROM_MAX_CODE_BYTES,
@@ -657,8 +657,8 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
 
     def _install_standard_disk(self, emu: RKNanoDEmulator) -> tuple[int, int]:
         """Write info records, Slot A/B firmware and recovery Copy A/B; return Slot A/B CRCs."""
-        emu.put_bytes(PART_BOOT1, BOOT1_INFO_A_SECTOR, make_boot_info(seq=10))
-        emu.put_bytes(PART_BOOT1, BOOT1_INFO_B_SECTOR, make_boot_info(seq=9))
+        emu.put_bytes(PART_BOOT0, BOOT0_INFO_A_SECTOR, make_boot_info(seq=10))
+        emu.put_bytes(PART_BOOT0, BOOT0_INFO_B_SECTOR, make_boot_info(seq=9))
 
         # Slot A firmware: code at SLOT_A_ENTRY, data + .bss at 0x03004000
         fw_a = make_image.build_firmware_image(
@@ -899,8 +899,8 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         ]
         emu = RKNanoDEmulator(target_addrs=ALL_TARGETS)
         self._install_standard_disk(emu)
-        emu.put_bytes(PART_BOOT1, BOOT1_INFO_A_SECTOR, make_boot_info(seq=10, regions=only_b))
-        emu.put_bytes(PART_BOOT1, BOOT1_INFO_B_SECTOR, make_boot_info(seq=9, regions=only_b))
+        emu.put_bytes(PART_BOOT0, BOOT0_INFO_A_SECTOR, make_boot_info(seq=10, regions=only_b))
+        emu.put_bytes(PART_BOOT0, BOOT0_INFO_B_SECTOR, make_boot_info(seq=9, regions=only_b))
         self._run_stage2(emu)
         self.assertEqual(jump(RECOVERY_A_ENTRY), emu.outcome)
         self.assertEqual(
@@ -911,7 +911,7 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         emu_one = RKNanoDEmulator(target_addrs=ALL_TARGETS)
         crc_a, _ = self._install_standard_disk(emu_one)
         emu_one.put_bytes(
-            PART_BOOT1, BOOT1_INFO_A_SECTOR, make_boot_info(seq=11, regions=only_b)
+            PART_BOOT0, BOOT0_INFO_A_SECTOR, make_boot_info(seq=11, regions=only_b)
         )
         self._run_stage2(emu_one)
         self.assertEqual(jump(SLOT_A_ENTRY), emu_one.outcome)
@@ -1083,11 +1083,25 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
         self.assertEqual(jump(SLOT_A_ENTRY), emu.outcome)
         self.assertEqual((BOOT_HANDOFF_MAGIC, crc_a), emu.handoff)
 
-    def test_both_boot1_info_corrupt_enters_recovery(self):
+    def test_boot1_is_left_to_the_firmware(self):
+        # Neither a start nor recovery's looks at boot1, whatever the firmware keeps there.
+        for extra, outcome in (({}, SLOT_A_ENTRY), ({"adc_value": ADC_MENU}, RECOVERY_A_ENTRY)):
+            emu = RKNanoDEmulator(target_addrs=ALL_TARGETS, **extra)
+            self._install_standard_disk(emu)
+            self._run_stage2(emu)
+            self.assertEqual(jump(outcome), emu.outcome)
+            selected = [
+                (arg >> 8) & 0x7
+                for idx, arg in emu.mmc_commands
+                if idx == MMC_SWITCH and (arg >> 16) & 0xFF == EXT_CSD_PARTITION_CONFIG
+            ]
+            self.assertNotIn(PART_BOOT1, selected)
+
+    def test_both_boot0_info_corrupt_enters_recovery(self):
         emu = RKNanoDEmulator(target_addrs=(SLOT_A_ENTRY, SLOT_B_ENTRY, RECOVERY_A_ENTRY))
         self._install_standard_disk(emu)
-        emu.sectors[PART_BOOT1][BOOT1_INFO_A_SECTOR] = bytes(SECTOR_SIZE)
-        emu.sectors[PART_BOOT1][BOOT1_INFO_B_SECTOR] = bytes(SECTOR_SIZE)
+        emu.sectors[PART_BOOT0][BOOT0_INFO_A_SECTOR] = bytes(SECTOR_SIZE)
+        emu.sectors[PART_BOOT0][BOOT0_INFO_B_SECTOR] = bytes(SECTOR_SIZE)
         self._run_stage2(emu)
         self.assertEqual(jump(RECOVERY_A_ENTRY), emu.outcome)
         self.assertEqual(
@@ -1407,7 +1421,7 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
                             self.assertEqual(jump(SLOT_A_ENTRY), emu.outcome)
 
     def test_fault_injection_boots_exactly_the_first_intact_image(self):
-        # Corrupt combinations across the boot1 info records, the boot0 recovery copies and
+        # Corrupt combinations across the boot0 info records, its recovery copies and
         # the firmware slots: (partition, lba, byte offset) and the one right outcome. A bad
         # info copy falls back to the other; a bad image falls to the next in boot order.
         slots_and_rec_a = [
@@ -1416,10 +1430,10 @@ class Stage1AndStage2EmulationTest(unittest.TestCase):
             (PART_BOOT0, BOOT0_COPY_A_SECTOR, 8),
         ]
         fault_cases = [
-            ([(PART_BOOT1, BOOT1_INFO_A_SECTOR, 0)], jump(SLOT_A_ENTRY)),
-            ([(PART_BOOT1, BOOT1_INFO_B_SECTOR, 12)], jump(SLOT_A_ENTRY)),
+            ([(PART_BOOT0, BOOT0_INFO_A_SECTOR, 0)], jump(SLOT_A_ENTRY)),
+            ([(PART_BOOT0, BOOT0_INFO_B_SECTOR, 12)], jump(SLOT_A_ENTRY)),
             (
-                [(PART_BOOT1, BOOT1_INFO_A_SECTOR, 0), (PART_BOOT1, BOOT1_INFO_B_SECTOR, 0)],
+                [(PART_BOOT0, BOOT0_INFO_A_SECTOR, 0), (PART_BOOT0, BOOT0_INFO_B_SECTOR, 0)],
                 jump(RECOVERY_A_ENTRY),
             ),
             ([(PART_USER, SLOT_A_LBA, 4)], jump(SLOT_B_ENTRY)),

@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 enum {
-    RB_BOOT_LOG_MAX_BODY_BYTES = (BOOT1_LOG_SECTORS - 1u) * BOOT_SECTOR_SIZE
+    RB_BOOT_LOG_MAX_BODY_BYTES = (BOOT0_LOG_SECTORS - 1u) * BOOT_SECTOR_SIZE
 };
 
 /* Initialise a fresh running log header for a new session. */

@@ -226,8 +226,8 @@ class CConstantsTest(unittest.TestCase):
         self.same(make_image.BOOT0_COPY_B_SECTOR, "BOOT0_COPY_B_SECTOR")
         self.same(make_image.BOOT0_COPY_SECTORS, "BOOT0_COPY_SECTORS")
         self.same(make_image.BOOT0_COPY_BYTES, "BOOT0_COPY_BYTES")
-        self.same(make_image.BOOT1_INFO_A_SECTOR, "BOOT1_INFO_A_SECTOR")
-        self.same(make_image.BOOT1_INFO_B_SECTOR, "BOOT1_INFO_B_SECTOR")
+        self.same(make_image.BOOT0_INFO_A_SECTOR, "BOOT0_INFO_A_SECTOR")
+        self.same(make_image.BOOT0_INFO_B_SECTOR, "BOOT0_INFO_B_SECTOR")
 
     def test_id_block_layout(self):
         self.same(idb_layout.IDB_FIRST_SECTOR, "BOOT_IDB_FIRST_SECTOR")

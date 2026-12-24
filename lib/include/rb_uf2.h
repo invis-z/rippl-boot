@@ -18,7 +18,7 @@ enum {
     RB_UF2_FLAG_NOT_MAIN_FLASH = 0x00000001u,
     RB_UF2_FLAG_FILE_CONTAINER = 0x00001000u,
     RB_UF2_FLAG_FAMILY_ID = 0x00002000u,
-    RB_UF2_MAX_BLOCKS = 139264u, /* Up to 34 MiB at 256 bytes/block (bitmap = 17 KiB) */
+    RB_UF2_MAX_BLOCKS = 139264u, /* 34 MiB at 256 bytes/block, more than a 30 MiB slot */
     RB_UF2_BITMAP_BYTES = RB_UF2_MAX_BLOCKS / 8u
 };
 

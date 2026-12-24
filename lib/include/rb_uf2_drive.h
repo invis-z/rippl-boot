@@ -12,7 +12,7 @@
 
 enum {
     RB_DRIVE_SECTOR_SIZE = 512u,
-    /* 128 MiB virtual FAT16 drive (fits full 34 MiB / 68 MiB UF2 files cleanly) */
+    /* 128 MiB virtual FAT16 drive (a full 30 MiB slot is a 60 MiB UF2 file) */
     RB_DRIVE_TOTAL_SECTORS = 262144u,
     RB_DRIVE_INFO_MAX_BYTES = 1024u,
     RB_DRIVE_FAILED_MAX_BYTES = 4096u
